@@ -1,5 +1,14 @@
 # @softzweig/spindle-drizzle
 
+## 0.1.2
+
+### Patch Changes
+
+- [`05e3b44`](https://github.com/softzweig/spindle/commit/05e3b44c14b15eed7d3d5169074b5dd127fd40c0) Thanks [@vinznt](https://github.com/vinznt)! - Add a `default` condition to every `exports` subpath so the ESM build also resolves for
+  consumers and tools that do not match the `import` condition.
+- Updated dependencies [[`05e3b44`](https://github.com/softzweig/spindle/commit/05e3b44c14b15eed7d3d5169074b5dd127fd40c0), [`204b8db`](https://github.com/softzweig/spindle/commit/204b8db40c8ef8b836c887d3091272bf0ebd4e10)]:
+  - @softzweig/spindle-core@0.1.2
+
 ## 0.1.1
 
 ### Patch Changes

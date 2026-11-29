@@ -1,5 +1,20 @@
 # @softzweig/spindle-memory
 
+## 0.2.0
+
+### Minor Changes
+
+- [#15](https://github.com/softzweig/spindle/pull/15) [`19e280b`](https://github.com/softzweig/spindle/commit/19e280b4b3fdca991935f12672ae088091708f96) Thanks [@vinznt](https://github.com/vinznt)! - Filter values compare by structure with `fast-deep-equal`, so a date, an array or a nested
+  object a caller built separately matches the row holding its equal instead of requiring the
+  same reference.
+
+### Patch Changes
+
+- [`05e3b44`](https://github.com/softzweig/spindle/commit/05e3b44c14b15eed7d3d5169074b5dd127fd40c0) Thanks [@vinznt](https://github.com/vinznt)! - Add a `default` condition to every `exports` subpath so the ESM build also resolves for
+  consumers and tools that do not match the `import` condition.
+- Updated dependencies [[`05e3b44`](https://github.com/softzweig/spindle/commit/05e3b44c14b15eed7d3d5169074b5dd127fd40c0), [`204b8db`](https://github.com/softzweig/spindle/commit/204b8db40c8ef8b836c887d3091272bf0ebd4e10)]:
+  - @softzweig/spindle-core@0.1.2
+
 ## 0.1.1
 
 ### Patch Changes
