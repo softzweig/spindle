@@ -1,5 +1,11 @@
 # @softzweig/spindle-drizzle
 
+## 0.1.3
+
+### Patch Changes
+
+- [`4beec21`](https://github.com/softzweig/spindle/commit/4beec21a263fa4e842c9ed7eda6d7f8b17bd29be) Thanks [@vinznt](https://github.com/vinznt)! - Widen the core peer range. The adapters declared `@softzweig/spindle-core` as `workspace:*`, which packs to the exact core version they were built against; they now use `workspace:^`, which packs to `^0.1.2`. The adapters only need core's 0.1 API, so any 0.1.x core satisfies the peer and a core patch release no longer reports an unmet peer.
+
 ## 0.1.2
 
 ### Patch Changes
