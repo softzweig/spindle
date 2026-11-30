@@ -45,13 +45,13 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@softzweig/spindle-core": "workspace:*",
+    "@softzweig/spindle-core": "workspace:^",
     "drizzle-orm": "^0.45.4"
   },
   "devDependencies": {
     "@electric-sql/pglite": "catalog:",
     "@libsql/client": "catalog:",
-    "@softzweig/spindle-core": "workspace:*",
+    "@softzweig/spindle-core": "workspace:^",
     "@softzweig/typescript-config": "workspace:*",
     "@types/node": "catalog:",
     "drizzle-orm": "catalog:",
