@@ -1,4 +1,4 @@
-import { SpindleError, SpindleErrorCode } from "../result.js";
+import { SpindleError, SpindleErrorCode, type SpindleFailureDetails } from "../result.js";
 
 /**
  * A repository failure a caller is expected to branch on.
@@ -30,47 +30,52 @@ import { SpindleError, SpindleErrorCode } from "../result.js";
  * @human
  */
 export class RepositoryError extends SpindleError {
-  constructor(code: SpindleErrorCode, message: string, details?: Record<string, unknown>) {
+  constructor(code: SpindleErrorCode, message: string, details?: SpindleFailureDetails) {
     super(code, message, details);
     this.name = "RepositoryError";
   }
 
-  static of(code: SpindleErrorCode, message: string, details?: Record<string, unknown>) {
+  static of(code: SpindleErrorCode, message: string, details?: SpindleFailureDetails) {
     return new RepositoryError(code, message, details);
   }
 
   /** No row matches the id an update was addressed to. */
-  static notFound(message: string, details?: Record<string, unknown>) {
+  static notFound(message: string, details?: SpindleFailureDetails) {
     return RepositoryError.of(SpindleErrorCode.NOT_FOUND, message, details);
   }
 
   /** The row breaks a column rule the backend enforces, such as a not-null constraint. */
-  static invalidInput(message: string, details?: Record<string, unknown>) {
+  static invalidInput(message: string, details?: SpindleFailureDetails) {
     return RepositoryError.of(SpindleErrorCode.INVALID_INPUT, message, details);
   }
 
   /** The caller is not allowed to read or write these rows. */
-  static forbidden(message: string, details?: Record<string, unknown>) {
+  static forbidden(message: string, details?: SpindleFailureDetails) {
     return RepositoryError.of(SpindleErrorCode.FORBIDDEN, message, details);
   }
 
   /** Existing state contradicts the write, such as a duplicate unique key. */
-  static conflict(message: string, details?: Record<string, unknown>) {
+  static conflict(message: string, details?: SpindleFailureDetails) {
     return RepositoryError.of(SpindleErrorCode.CONFLICT, message, details);
   }
 
   /** The write is not allowed in the current state, such as deleting a claimed row. */
-  static preconditionFailed(message: string, details?: Record<string, unknown>) {
+  static preconditionFailed(message: string, details?: SpindleFailureDetails) {
     return RepositoryError.of(SpindleErrorCode.PRECONDITION_FAILED, message, details);
   }
 
   /** The backend cannot be reached; the same write may succeed later. */
-  static unavailable(message: string, details?: Record<string, unknown>) {
+  static unavailable(message: string, details?: SpindleFailureDetails) {
     return RepositoryError.of(SpindleErrorCode.UNAVAILABLE, message, details);
   }
 
   /** A failure the adapter could not classify. */
-  static unknown(message: string, details?: Record<string, unknown>) {
+  static unknown(message: string, details?: SpindleFailureDetails) {
     return RepositoryError.of(SpindleErrorCode.UNKNOWN, message, details);
+  }
+
+  /** A rate limit or quota was exceeded. */
+  static limited(message: string, details?: SpindleFailureDetails) {
+    return RepositoryError.of(SpindleErrorCode.LIMITED, message, details);
   }
 }

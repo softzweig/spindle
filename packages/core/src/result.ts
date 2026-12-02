@@ -9,6 +9,9 @@ export type SpindleResult<T> = SpindleSuccess<T> | SpindleFailure;
 
 export type SpindleErrorCode = (typeof SpindleErrorCode)[keyof typeof SpindleErrorCode];
 
+/** The free-form details every Spindle failure carries. */
+export type SpindleFailureDetails = Record<string, unknown>;
+
 /**
  * Failure categories Spindle reports to callers.
  *
@@ -33,6 +36,8 @@ export const SpindleErrorCode = Object.freeze({
   UNAVAILABLE: "unavailable",
   /** A failure the caller could not classify. */
   UNKNOWN: "unknown",
+  /** A rate limit or any quota has been exceeded. */
+  LIMITED: "limited",
 });
 
 /**
@@ -49,7 +54,7 @@ export abstract class SpindleError extends Error {
   constructor(
     readonly code: SpindleErrorCode,
     message: string,
-    readonly details?: Record<string, unknown>,
+    readonly details?: SpindleFailureDetails,
   ) {
     super(message);
   }

@@ -23,6 +23,7 @@ describe("RepositoryError", () => {
     ["preconditionFailed", SpindleErrorCode.PRECONDITION_FAILED],
     ["unavailable", SpindleErrorCode.UNAVAILABLE],
     ["unknown", SpindleErrorCode.UNKNOWN],
+    ["limited", SpindleErrorCode.LIMITED],
   ] as const)("%s builds a %s error", ([factory, code]) => {
     const details = { id: 1 };
     const error = RepositoryError[factory]("Message", details);
