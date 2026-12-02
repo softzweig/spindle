@@ -6,12 +6,15 @@ import type {
 } from "@softzweig/spindle-core/repository";
 import type { InferInsertModel, InferSelectModel, SQL } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
-import { AbstractDrizzleRepository, type DrizzleDatabase, pagingById } from "../repository.js";
+import {
+  AbstractDrizzleRepository,
+  type DrizzleDatabase,
+  type DrizzlePaging,
+  pagingById,
+  type RowEntity,
+} from "../repository.js";
 
-type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<
-  Entity & InferSelectModel<TTable>,
-  SQL
->;
+type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<RowEntity<TTable>, SQL>;
 
 /**
  * Postgres binding for entities whose DTO is exactly their table row, so both
@@ -27,19 +30,29 @@ type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<
  */
 export class PostgresRepository<
   TTable extends PgTable,
-  TEntity extends Entity = Entity & InferSelectModel<TTable>,
+  TEntity extends Entity = RowEntity<TTable>,
   TFilter extends EntityFilter<TEntity, SQL> = EntityFilter<TEntity, SQL>,
   TCursor = EntityId<TEntity>,
 > extends AbstractDrizzleRepository<TTable, TEntity, TFilter, TCursor, InferInsertModel<TTable>> {
+  /**
+   * Binds the identity repository for `table`.
+   *
+   * The paging spec decides the entity and the cursor: one typed for a narrower entity
+   * yields a repository of that entity instead of the row widened by `Entity`. Without
+   * one, the entity is {@link RowEntity} of the table.
+   */
   static of<
     TTable extends PgTable,
     TFilter extends PostgresIdentityFilter<TTable> = PostgresIdentityFilter<TTable>,
-  >(db: DrizzleDatabase, table: TTable) {
-    return new PostgresRepository<TTable, Entity & InferSelectModel<TTable>, TFilter>(
-      db,
-      table,
-      pagingById(table),
-    );
+    TEntity extends Entity = RowEntity<TTable>,
+    TCursor = EntityId<TEntity>,
+  >(
+    db: DrizzleDatabase,
+    table: TTable,
+    paging: (table: TTable) => DrizzlePaging<TEntity, TCursor> = (table) =>
+      pagingById<TEntity>(table) as DrizzlePaging<TEntity, TCursor>,
+  ): PostgresRepository<TTable, TEntity, TFilter & EntityFilter<TEntity, SQL>, TCursor> {
+    return new PostgresRepository(db, table, paging(table));
   }
 
   protected toDto(row: InferSelectModel<TTable>): TEntity {
