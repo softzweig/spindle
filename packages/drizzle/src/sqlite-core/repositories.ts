@@ -29,7 +29,7 @@ export class SqliteRepository<
   TEntity extends Entity = Entity & InferSelectModel<TTable>,
   TFilter extends EntityFilter<TEntity, SQL> = EntityFilter<TEntity, SQL>,
   TCursor = EntityId<TEntity>,
-> extends AbstractDrizzleRepository<TTable, TEntity, TFilter, TCursor> {
+> extends AbstractDrizzleRepository<TTable, TEntity, TFilter, TCursor, InferInsertModel<TTable>> {
   static of<
     TTable extends SQLiteTable,
     TFilter extends SqliteIdentityFilter<TTable> = SqliteIdentityFilter<TTable>,

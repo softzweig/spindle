@@ -70,6 +70,11 @@ import { SqliteRepository } from "@softzweig/spindle-drizzle/sqlite-core";
 const assets = PostgresRepository.of(db, assetsTable);
 ```
 
+An identity repository takes the table's `$inferInsert` shape, so a column the database
+generates, a serial id or a `defaultNow()` timestamp, can be left out of `insert` and comes
+back filled from the returned row. A repository that maps rows to a domain entity keeps the
+entity's own insert shape instead.
+
 ## Pagination
 
 `list` returns one page and the cursor that continues it. A repository declares how its
