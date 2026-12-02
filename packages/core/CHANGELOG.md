@@ -1,5 +1,11 @@
 # @softzweig/spindle-core
 
+## 0.2.0
+
+### Minor Changes
+
+- [`2a7a30a`](https://github.com/softzweig/spindle/commit/2a7a30a3fd14860dae1c11d5c031f83e6fe69d73) Thanks [@vinznt](https://github.com/vinznt)! - Add the `LIMITED` error code for rate limits and quotas, with `ServiceError.limited()` and `RepositoryError.limited()`, and export `SpindleFailureDetails` as the shared details type.
+
 ## 0.1.2
 
 ### Patch Changes

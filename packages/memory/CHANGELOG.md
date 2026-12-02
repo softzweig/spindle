@@ -1,5 +1,12 @@
 # @softzweig/spindle-memory
 
+## 0.2.2
+
+### Patch Changes
+
+- Updated dependencies [[`2a7a30a`](https://github.com/softzweig/spindle/commit/2a7a30a3fd14860dae1c11d5c031f83e6fe69d73)]:
+  - @softzweig/spindle-core@0.2.0
+
 ## 0.2.1
 
 ### Patch Changes

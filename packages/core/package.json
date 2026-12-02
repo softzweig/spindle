@@ -1,6 +1,6 @@
 {
   "name": "@softzweig/spindle-core",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Composable primitives for building consistent, provider-independent backend systems.",
   "license": "MIT",
   "repository": {
