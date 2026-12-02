@@ -23,6 +23,7 @@ describe("SpindleErrorCode", () => {
       PRECONDITION_FAILED: "precondition_failed",
       UNAVAILABLE: "unavailable",
       UNKNOWN: "unknown",
+      LIMITED: "limited",
     });
     expect(Object.isFrozen(SpindleErrorCode)).toBe(true);
   });

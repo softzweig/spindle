@@ -1,4 +1,4 @@
-import { SpindleError, SpindleErrorCode } from "../result.js";
+import { SpindleError, SpindleErrorCode, type SpindleFailureDetails } from "../result.js";
 
 /** What an authorization hook may answer: only `true` permits, a string refuses with its reason. */
 export type AuthorizationVerdict = boolean | undefined | null | string;
@@ -15,47 +15,51 @@ export type AuthorizationVerdict = boolean | undefined | null | string;
  * @human
  */
 export class ServiceError extends SpindleError {
-  constructor(code: SpindleErrorCode, message: string, details?: Record<string, unknown>) {
+  constructor(code: SpindleErrorCode, message: string, details?: SpindleFailureDetails) {
     super(code, message, details);
     this.name = "ServiceError";
   }
 
-  static of(code: SpindleErrorCode, message: string, details?: Record<string, unknown>) {
+  static of(code: SpindleErrorCode, message: string, details?: SpindleFailureDetails) {
     return new ServiceError(code, message, details);
   }
 
-  static notFound(message: string, details?: Record<string, unknown>) {
+  static notFound(message: string, details?: SpindleFailureDetails) {
     return ServiceError.of(SpindleErrorCode.NOT_FOUND, message, details);
   }
 
-  static invalidInput(message: string, details?: Record<string, unknown>) {
+  static invalidInput(message: string, details?: SpindleFailureDetails) {
     return ServiceError.of(SpindleErrorCode.INVALID_INPUT, message, details);
   }
 
-  static forbidden(message: string, details?: Record<string, unknown>) {
+  static forbidden(message: string, details?: SpindleFailureDetails) {
     return ServiceError.of(SpindleErrorCode.FORBIDDEN, message, details);
   }
 
-  static conflict(message: string, details?: Record<string, unknown>) {
+  static conflict(message: string, details?: SpindleFailureDetails) {
     return ServiceError.of(SpindleErrorCode.CONFLICT, message, details);
   }
 
-  static preconditionFailed(message: string, details?: Record<string, unknown>) {
+  static preconditionFailed(message: string, details?: SpindleFailureDetails) {
     return ServiceError.of(SpindleErrorCode.PRECONDITION_FAILED, message, details);
   }
 
-  static unavailable(message: string, details?: Record<string, unknown>) {
+  static unavailable(message: string, details?: SpindleFailureDetails) {
     return ServiceError.of(SpindleErrorCode.UNAVAILABLE, message, details);
   }
 
-  static unknown(message: string, details?: Record<string, unknown>) {
+  static unknown(message: string, details?: SpindleFailureDetails) {
     return ServiceError.of(SpindleErrorCode.UNKNOWN, message, details);
+  }
+
+  static limited(message: string, details?: SpindleFailureDetails) {
+    return ServiceError.of(SpindleErrorCode.LIMITED, message, details);
   }
 
   static assert(
     condition: unknown,
     message: string,
-    details?: Record<string, unknown>,
+    details?: SpindleFailureDetails,
     code: SpindleErrorCode = SpindleErrorCode.PRECONDITION_FAILED,
   ): asserts condition {
     if (condition) return;
@@ -65,7 +69,7 @@ export class ServiceError extends SpindleError {
   static assertFound(
     condition: unknown,
     message: string,
-    details?: Record<string, unknown>,
+    details?: SpindleFailureDetails,
   ): asserts condition {
     ServiceError.assert(condition, message, details, SpindleErrorCode.NOT_FOUND);
   }
@@ -73,7 +77,7 @@ export class ServiceError extends SpindleError {
   static assertConflict(
     condition: unknown,
     message: string,
-    details?: Record<string, unknown>,
+    details?: SpindleFailureDetails,
   ): asserts condition {
     ServiceError.assert(condition, message, details, SpindleErrorCode.CONFLICT);
   }
@@ -81,7 +85,7 @@ export class ServiceError extends SpindleError {
   static assertAllowed(
     condition: unknown,
     message: string,
-    details?: Record<string, unknown>,
+    details?: SpindleFailureDetails,
   ): asserts condition {
     ServiceError.assert(condition, message, details, SpindleErrorCode.FORBIDDEN);
   }
@@ -89,7 +93,7 @@ export class ServiceError extends SpindleError {
   static assertValidInput(
     condition: unknown,
     message: string,
-    details?: Record<string, unknown>,
+    details?: SpindleFailureDetails,
   ): asserts condition {
     ServiceError.assert(condition, message, details, SpindleErrorCode.INVALID_INPUT);
   }
@@ -97,7 +101,7 @@ export class ServiceError extends SpindleError {
   static assertAvailable(
     condition: unknown,
     message: string,
-    details?: Record<string, unknown>,
+    details?: SpindleFailureDetails,
   ): asserts condition {
     ServiceError.assert(condition, message, details, SpindleErrorCode.UNAVAILABLE);
   }
@@ -108,7 +112,7 @@ export class ServiceError extends SpindleError {
    */
   static assertPermitted(
     verdict: AuthorizationVerdict,
-    details?: Record<string, unknown>,
+    details?: SpindleFailureDetails,
   ): asserts verdict is true {
     if (verdict === true) return;
 
