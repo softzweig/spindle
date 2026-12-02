@@ -70,6 +70,11 @@ import { SqliteRepository } from "@softzweig/spindle-drizzle/sqlite-core";
 const assets = PostgresRepository.of(db, assetsTable);
 ```
 
+`of` also takes the paging spec, and its entity type flows into the repository: a spec
+typed for a narrower entity, `pagingById<Asset>` for instance, produces a repository of
+`Asset` rather than of the row widened by `Entity`. Without one it pages by the row id and
+the entity is the table's own row.
+
 An identity repository takes the table's `$inferInsert` shape, so a column the database
 generates, a serial id or a `defaultNow()` timestamp, can be left out of `insert` and comes
 back filled from the returned row. A repository that maps rows to a domain entity keeps the

@@ -32,6 +32,23 @@ import { toRepositoryError } from "./errors.js";
 /** A row as returned by a statement whose table type is only known generically. */
 type Row = Record<string, unknown>;
 
+/**
+ * A row that can stand as an entity: the columns the table selects, and an id a repository
+ * addresses rows by.
+ *
+ * A row that already carries a string or number id is used as it is, so the entity stays
+ * exactly the selected type. A table without one gets the id added.
+ *
+ * Unlike `Entity & InferSelectModel<TTable>`, no index signature is added, so the entity
+ * keeps exactly the table's keys and a property the table does not have is a type error.
+ */
+export type RowEntity<TTable extends Table> =
+  InferSelectModel<TTable> extends {
+    id: string | number;
+  }
+    ? InferSelectModel<TTable>
+    : InferSelectModel<TTable> & { id: string | number };
+
 /** A selected row set, with the limit step every dialect supports. */
 interface SelectedTable {
   where(condition: SQL | undefined): PromiseLike<Row[]>;
@@ -225,7 +242,7 @@ export const pagingByCreatedAt = <TEntity extends CreatedAtEntity>(table: {
  */
 export abstract class AbstractDrizzleRepository<
   TTable extends Table,
-  TEntity extends Entity = Entity & InferSelectModel<TTable>,
+  TEntity extends Entity = RowEntity<TTable>,
   TFilter extends EntityFilter<TEntity, SQL> = EntityFilter<TEntity, SQL>,
   TCursor = EntityId<TEntity>,
   TInsert extends Row = EntityInsert<TEntity>,

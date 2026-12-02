@@ -211,6 +211,17 @@ describe("AbstractDrizzleRepository", () => {
       ).rejects.toThrow(TypeError);
     });
 
+    it("keeps the entity insert shape when the binding maps its own rows", () => {
+      const repository = new AssetRepository(createProxy([], () => []));
+
+      const insertWithoutTimestamp = () => {
+        // @ts-expect-error a mapper binding has no column defaults to fall back on
+        return repository.insert({ key: "assets/a.png", size: 42, note: null });
+      };
+
+      expect(insertWithoutTimestamp).toBeTypeOf("function");
+    });
+
     it("patches by id and maps the returned row", async () => {
       const { repository, queries } = createRepository();
 
