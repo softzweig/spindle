@@ -219,13 +219,16 @@ export const pagingByCreatedAt = <TEntity extends CreatedAtEntity>(table: {
  *
  * The table is the first parameter and the entity defaults to its row type, so an
  * identity repository only has to name the table while a mapper-driven one names
- * both.
+ * both. The last one is what a caller may supply to create a row: it defaults to the
+ * entity's insert shape, and an identity binding narrows it to the table's insert
+ * model, so columns the database generates are optional at the call site.
  */
 export abstract class AbstractDrizzleRepository<
   TTable extends Table,
   TEntity extends Entity = Entity & InferSelectModel<TTable>,
   TFilter extends EntityFilter<TEntity, SQL> = EntityFilter<TEntity, SQL>,
   TCursor = EntityId<TEntity>,
+  TInsert extends Row = EntityInsert<TEntity>,
 > extends AbstractRepository<TEntity, DrizzleContext, TFilter, TCursor> {
   /** The table this repository reads and writes. */
   readonly table: TTable;
@@ -309,10 +312,20 @@ export abstract class AbstractDrizzleRepository<
     return this.toDtos(rows);
   }
 
-  override async insert(dto: Readonly<EntityInsert<TEntity>>): Promise<TEntity> {
-    const rows = await this.attempt(() =>
-      this.db.insert(this.source()).values(this.toRow(dto)).returning(),
-    );
+  /**
+   * Inserts a new entity and returns the row the database reports.
+   *
+   * Accepts the entity's insert shape, and the adapter's own when it binds one. An
+   * identity binding narrows that to the table's insert model, so an id or a timestamp
+   * the database generates may be left out instead of being supplied here.
+   */
+  override async insert(
+    dto: Readonly<TInsert> | Readonly<EntityInsert<TEntity>>,
+  ): Promise<TEntity> {
+    // `TInsert` is the adapter's own insert shape, which `toRow` narrows to the columns
+    // the table accepts.
+    const values = this.toRow(dto as Readonly<Partial<EntityInsert<TEntity>>>);
+    const rows = await this.attempt(() => this.db.insert(this.source()).values(values).returning());
     const [row] = rows;
 
     if (!row) throw new TypeError("insert returned no row");

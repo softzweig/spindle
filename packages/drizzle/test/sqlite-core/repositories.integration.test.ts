@@ -1,6 +1,8 @@
 import { createClient } from "@libsql/client";
+import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   type Asset,
   describeRepositoryContract,
@@ -39,4 +41,34 @@ describeRepositoryContract("sqlite-core", async () => {
       client.close();
     },
   };
+});
+
+/** A table whose id and timestamp come from the database, not the caller. */
+const notes = sqliteTable("notes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  body: text("body").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+});
+
+describe("sqlite-core insert defaults", () => {
+  const client = createClient({ url: ":memory:" });
+  const repository = SqliteRepository.of(drizzle(client), notes);
+
+  beforeAll(async () => {
+    await client.execute(
+      'create table "notes" ("id" integer primary key autoincrement, "body" text not null, "created_at" integer not null default (unixepoch()))',
+    );
+  });
+
+  afterAll(() => {
+    client.close();
+  });
+
+  it("inserts a row the database fills and returns the filled entity", async () => {
+    const created = await repository.insert({ body: "hello" });
+
+    expect(created.body).toBe("hello");
+    expect(created.id).toBeTypeOf("number");
+    expect(created.createdAt).toBeInstanceOf(Date);
+  });
 });

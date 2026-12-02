@@ -30,7 +30,7 @@ export class PostgresRepository<
   TEntity extends Entity = Entity & InferSelectModel<TTable>,
   TFilter extends EntityFilter<TEntity, SQL> = EntityFilter<TEntity, SQL>,
   TCursor = EntityId<TEntity>,
-> extends AbstractDrizzleRepository<TTable, TEntity, TFilter, TCursor> {
+> extends AbstractDrizzleRepository<TTable, TEntity, TFilter, TCursor, InferInsertModel<TTable>> {
   static of<
     TTable extends PgTable,
     TFilter extends PostgresIdentityFilter<TTable> = PostgresIdentityFilter<TTable>,
