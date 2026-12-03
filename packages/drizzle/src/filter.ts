@@ -1,5 +1,7 @@
 import type { Column, SQL } from "drizzle-orm";
 import {
+  sql,
+  and as sqlAnd,
   between as sqlBetween,
   eq as sqlEq,
   gt as sqlGt,
@@ -15,6 +17,7 @@ import {
   notIlike as sqlNotIlike,
   notInArray as sqlNotInArray,
   notLike as sqlNotLike,
+  or as sqlOr,
 } from "drizzle-orm";
 
 /** Marks a value as a condition, with a well-known symbol no JSON column can reproduce. */
@@ -46,6 +49,20 @@ export function isFilterCondition(value: unknown): value is FilterCondition {
   if (typeof value !== "object" || value === null) return false;
 
   return (value as { [FILTER_CONDITION]?: unknown })[FILTER_CONDITION] === true;
+}
+
+/** @see {@link sqlAnd}, {@link FilterCondition} */
+export function and(...conditions: readonly FilterCondition[]): FilterCondition {
+  return condition(
+    (column) => sqlAnd(...conditions.map((part) => part.build(column))) ?? sql`true`,
+  );
+}
+
+/** @see {@link sqlOr}, {@link FilterCondition} */
+export function or(...conditions: readonly FilterCondition[]): FilterCondition {
+  return condition(
+    (column) => sqlOr(...conditions.map((part) => part.build(column))) ?? sql`false`,
+  );
 }
 
 /** @see {@link sqlEq}, {@link FilterCondition} */
