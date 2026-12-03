@@ -193,6 +193,14 @@ A `null` value already covers `is null`. Every helper comes from the package roo
 surface drizzle uses for its own operators. `ilike` and `notIlike` are Postgres only: SQLite
 rejects them, and its `like` is already case insensitive for ASCII.
 
+Conditions compose. `and(...)` and `or(...)` take conditions and apply them to the same
+column, so one key can express several operators:
+
+```ts
+await assets.findMany({ key: or(ilike("%.png"), like("%.jpg")) });
+// ... where ("key" ilike $1 or "key" like $2)
+```
+
 Anything the helpers do not cover is `condition(...)` with any drizzle expression, for
 example a cast on the column before comparing it. A raw `SQL` value still works too, and
 keeps meaning the right-hand side of `=`.

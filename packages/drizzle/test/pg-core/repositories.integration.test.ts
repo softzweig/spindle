@@ -6,7 +6,7 @@ import {
   type Asset,
   describeRepositoryContract,
 } from "../../../core/test/contract/repository.contract.js";
-import { between, ilike } from "../../src/filter.js";
+import { and, between, eq, gt, ilike, like, lt, or } from "../../src/filter.js";
 import { PostgresRepository } from "../../src/pg-core/repositories.js";
 import { type CreatedAtCursor, pagingByCreatedAt } from "../../src/repository.js";
 import { type AssetFilter, type AssetSizeFilter, assets, assetsDdl } from "../support/assets.js";
@@ -65,6 +65,18 @@ describe("pg-core filter conditions", () => {
     const found = await repository.findMany({ size: between(10, 100) });
 
     expect(found.map((asset) => asset.id)).toEqual(["a_1"]);
+  });
+
+  it("matches composed alternatives on one column", async () => {
+    const found = await repository.findMany({ key: or(ilike("%.png"), like("%.jpg")) });
+
+    expect(found.map((asset) => asset.id).sort()).toEqual(["a_1", "a_2"]);
+  });
+
+  it("nests composed requirements inside alternatives", async () => {
+    const found = await repository.findMany({ size: or(and(gt(10), lt(50)), eq(7)) });
+
+    expect(found.map((asset) => asset.id).sort()).toEqual(["a_1", "a_2"]);
   });
 });
 

@@ -5,7 +5,19 @@ import { pgTable, text } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pg-proxy";
 import { describe, expect, it } from "vitest";
 import type { Asset } from "../../core/test/contract/repository.contract.js";
-import { between, gt, ilike, isFilterCondition, isNotNull, like, oneOf } from "../src/filter.js";
+import {
+  and,
+  between,
+  eq,
+  gt,
+  ilike,
+  isFilterCondition,
+  isNotNull,
+  like,
+  lt,
+  oneOf,
+  or,
+} from "../src/filter.js";
 import { PostgresRepository } from "../src/pg-core/repositories.js";
 import {
   AbstractDrizzleRepository,
@@ -463,6 +475,89 @@ describe("AbstractDrizzleRepository", () => {
     it("does not mistake lookalike data for a condition", () => {
       expect(isFilterCondition({ build: () => undefined })).toBe(false);
       expect(isFilterCondition(ilike("%.png"))).toBe(true);
+    });
+
+    it("composes alternatives on one column", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.findMany({ key: or(ilike("%.png"), like("%.jpg")) });
+
+      expect(queries[0]?.sql).toContain('("assets"."key" ilike $1 or "assets"."key" like $2)');
+      expect(queries[0]?.params).toEqual(["%.png", "%.jpg"]);
+    });
+
+    it("composes requirements on one column", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.findMany({ size: and(gt(1), lt(10)) });
+
+      expect(queries[0]?.sql).toContain('"assets"."size" > $1 and "assets"."size" < $2');
+      expect(queries[0]?.params).toEqual([1, 10]);
+    });
+
+    it("binds every alternative in the order it was given", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.findMany({ key: or(ilike("%a%"), like("%b%"), like("%c%")) });
+
+      expect(queries[0]?.sql).toContain(
+        '("assets"."key" ilike $1 or "assets"."key" like $2 or "assets"."key" like $3)',
+      );
+      expect(queries[0]?.params).toEqual(["%a%", "%b%", "%c%"]);
+    });
+
+    it("nests requirements inside alternatives", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.findMany({ size: or(and(gt(1), lt(10)), eq(42)) });
+
+      expect(queries[0]?.sql).toContain('"assets"."size" > $1');
+      expect(queries[0]?.sql).toContain('"assets"."size" < $2');
+      expect(queries[0]?.sql).toContain('"assets"."size" = $3');
+      expect(queries[0]?.params).toEqual([1, 10, 42]);
+    });
+
+    it("composes inside a filter with other keys", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.findMany({ key: or(ilike("%.png"), like("%.jpg")), size: gt(20) });
+
+      expect(queries[0]?.sql).toContain('("assets"."key" ilike $1 or "assets"."key" like $2)');
+      expect(queries[0]?.sql).toContain('"assets"."size" > $3');
+      expect(queries[0]?.params).toEqual(["%.png", "%.jpg", 20]);
+    });
+
+    it("composes inside a filter write", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.patchWhere({ size: or(eq(1), eq(2)) }, { size: 5 });
+
+      expect(queries[0]?.sql).toContain('update "assets" set');
+      expect(queries[0]?.sql).toContain('"assets"."size" = $2 or "assets"."size" = $3');
+      expect(queries[0]?.params).toEqual([5, 1, 2]);
+    });
+
+    it("composes nothing to the logical identity", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.findMany({ size: or() });
+      await repository.findMany({ size: and() });
+
+      expect(queries[0]?.sql).toContain("where false");
+      expect(queries[1]?.sql).toContain("where true");
+    });
+
+    it("accepts composed conditions on an identity binding", async () => {
+      const queries: Query[] = [];
+      const repository = PostgresRepository.of(
+        createProxy(queries, () => []),
+        assets,
+      );
+
+      await repository.findMany({ size: or(eq(1), eq(2)) });
+
+      expect(queries[0]?.sql).toContain('("assets"."size" = $1 or "assets"."size" = $2)');
+      expect(queries[0]?.params).toEqual([1, 2]);
     });
   });
 });
