@@ -6,6 +6,7 @@ import {
   type Asset,
   describeRepositoryContract,
 } from "../../../core/test/contract/repository.contract.js";
+import { between, ilike } from "../../src/filter.js";
 import { PostgresRepository } from "../../src/pg-core/repositories.js";
 import { type CreatedAtCursor, pagingByCreatedAt } from "../../src/repository.js";
 import { type AssetFilter, type AssetSizeFilter, assets, assetsDdl } from "../support/assets.js";
@@ -30,6 +31,41 @@ describeRepositoryContract("pg-core", async () => {
     },
     close: () => client.close(),
   };
+});
+
+describe("pg-core filter conditions", () => {
+  const client = new PGlite();
+  const repository = PostgresRepository.of(drizzle(client), assets);
+
+  beforeAll(async () => {
+    await client.exec(assetsDdl);
+    await repository.insert({
+      id: "a_1",
+      key: "assets/A.PNG",
+      size: 42,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    await repository.insert({
+      id: "a_2",
+      key: "assets/b.png",
+      size: 7,
+      createdAt: new Date("2026-01-02T00:00:00.000Z"),
+    });
+  });
+
+  afterAll(async () => {
+    await client.close();
+  });
+
+  it("matches a pattern case insensitively with ilike", async () => {
+    await expect(repository.findMany({ key: ilike("%.png") })).resolves.toHaveLength(2);
+  });
+
+  it("matches a range with between", async () => {
+    const found = await repository.findMany({ size: between(10, 100) });
+
+    expect(found.map((asset) => asset.id)).toEqual(["a_1"]);
+  });
 });
 
 /** A table whose id and timestamp come from the database, not the caller. */

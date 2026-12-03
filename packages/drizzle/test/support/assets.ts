@@ -2,6 +2,7 @@ import type { EntityFilter, EntityId, EntityInsert } from "@softzweig/spindle-co
 import type { SQL } from "drizzle-orm";
 import { integer, pgTable, text, timestamp } from "drizzle-orm/pg-core";
 import type { Asset } from "../../../core/test/contract/repository.contract.js";
+import type { DrizzleFilterValue } from "../../src/filter.js";
 import {
   AbstractDrizzleRepository,
   type DrizzleDatabase,
@@ -21,8 +22,8 @@ export const assetsDdl =
 
 export type AssetRow = typeof assets.$inferSelect;
 
-/** Drizzle filters may also carry raw SQL, which is what its `sql` extension value is. */
-export type AssetFilter = EntityFilter<Asset, SQL>;
+/** Drizzle filters may also carry raw SQL or a condition, which is what a key may compare by. */
+export type AssetFilter = EntityFilter<Asset, DrizzleFilterValue>;
 
 /** A filter that also requires `size`, the shape a repository can narrow to. */
 export type AssetSizeFilter = EntityFilter<Asset, SQL> & { readonly size: number };

@@ -28,6 +28,7 @@ import {
   type Table,
 } from "drizzle-orm";
 import { toRepositoryError } from "./errors.js";
+import { type DrizzleFilterValue, isFilterCondition } from "./filter.js";
 
 /** A row as returned by a statement whose table type is only known generically. */
 type Row = Record<string, unknown>;
@@ -243,7 +244,10 @@ export const pagingByCreatedAt = <TEntity extends CreatedAtEntity>(table: {
 export abstract class AbstractDrizzleRepository<
   TTable extends Table,
   TEntity extends Entity = RowEntity<TTable>,
-  TFilter extends EntityFilter<TEntity, SQL> = EntityFilter<TEntity, SQL>,
+  TFilter extends EntityFilter<TEntity, DrizzleFilterValue> = EntityFilter<
+    TEntity,
+    DrizzleFilterValue
+  >,
   TCursor = EntityId<TEntity>,
   TInsert extends Row = EntityInsert<TEntity>,
 > extends AbstractRepository<TEntity, DrizzleContext, TFilter, TCursor> {
@@ -399,6 +403,10 @@ export abstract class AbstractDrizzleRepository<
   /**
    * Translates the property filter, requiring every key to map to a column.
    *
+   * A value is compared by equality, by `in (...)`, by `is null`, or handed to the clause
+   * builder of a {@link FilterCondition}, in that order. Because every method that takes a
+   * filter goes through here, a condition works for reads and writes alike.
+   *
    * Public so a custom statement can reuse the same filter semantics as the
    * inherited reads instead of rebuilding them.
    *
@@ -413,6 +421,7 @@ export abstract class AbstractDrizzleRepository<
         .map(([property, value]) => {
           const column = columns[property];
           if (!column) throw new TypeError(`filter property "${property}" has no column mapping`);
+          if (isFilterCondition(value)) return value.build(column);
           if (value === null) return isNull(column);
           return Array.isArray(value) ? inArray(column, value) : eq(column, value);
         }),

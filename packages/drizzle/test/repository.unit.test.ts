@@ -5,6 +5,8 @@ import { pgTable, text } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pg-proxy";
 import { describe, expect, it } from "vitest";
 import type { Asset } from "../../core/test/contract/repository.contract.js";
+import { between, gt, ilike, isFilterCondition, isNotNull, like, oneOf } from "../src/filter.js";
+import { PostgresRepository } from "../src/pg-core/repositories.js";
 import {
   AbstractDrizzleRepository,
   type CreatedAtCursor,
@@ -400,6 +402,67 @@ describe("AbstractDrizzleRepository", () => {
       expect(() => new KeyRepository(createProxy([], () => []))).toThrow(
         'table has no "id" column',
       );
+    });
+  });
+
+  describe("conditions", () => {
+    it("builds an ilike clause", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.findMany({ key: ilike("%.png") });
+
+      expect(queries[0]?.sql).toContain('"assets"."key" ilike $1');
+      expect(queries[0]?.params).toEqual(["%.png"]);
+    });
+
+    it("builds a range clause", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.findMany({ size: between(20, 100) });
+
+      expect(queries[0]?.sql).toContain('"assets"."size" between $1 and $2');
+      expect(queries[0]?.params).toEqual([20, 100]);
+    });
+
+    it("combines conditions with values and a limit", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.findMany({ size: gt(20), note: isNotNull(), limit: 5 });
+
+      expect(queries[0]?.sql).toContain('"assets"."size" > $1');
+      expect(queries[0]?.sql).toContain('"assets"."note" is not null');
+      expect(queries[0]?.params).toEqual([20, 5]);
+    });
+
+    it("compiles a condition into a filter write", async () => {
+      const { repository, queries } = createRepository();
+
+      await expect(repository.patchWhere({ key: like("assets/%") }, { size: 64 })).resolves.toEqual(
+        [row],
+      );
+
+      expect(queries[0]?.sql).toContain('update "assets" set');
+      expect(queries[0]?.sql).toContain('"assets"."key" like $2');
+      expect(queries[0]?.params).toEqual([64, "assets/%"]);
+    });
+
+    it("accepts conditions on an identity binding", async () => {
+      const queries: Query[] = [];
+      const repository = PostgresRepository.of(
+        createProxy(queries, () => []),
+        assets,
+      );
+
+      await repository.findMany({ key: ilike("%.png"), size: oneOf([1, 2]) });
+
+      expect(queries[0]?.sql).toContain('"assets"."key" ilike $1');
+      expect(queries[0]?.sql).toContain('"assets"."size" in ($2, $3)');
+      expect(queries[0]?.params).toEqual(["%.png", 1, 2]);
+    });
+
+    it("does not mistake lookalike data for a condition", () => {
+      expect(isFilterCondition({ build: () => undefined })).toBe(false);
+      expect(isFilterCondition(ilike("%.png"))).toBe(true);
     });
   });
 });
