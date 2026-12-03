@@ -4,8 +4,9 @@ import type {
   EntityId,
   EntityInsert,
 } from "@softzweig/spindle-core/repository";
-import type { InferInsertModel, InferSelectModel, SQL } from "drizzle-orm";
+import type { InferInsertModel, InferSelectModel } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
+import type { DrizzleFilterValue } from "../filter.js";
 import {
   AbstractDrizzleRepository,
   type DrizzleDatabase,
@@ -14,7 +15,10 @@ import {
   type RowEntity,
 } from "../repository.js";
 
-type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<RowEntity<TTable>, SQL>;
+type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<
+  RowEntity<TTable>,
+  DrizzleFilterValue
+>;
 
 /**
  * Postgres binding for entities whose DTO is exactly their table row, so both
@@ -23,7 +27,7 @@ type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<RowEntity<TTa
  * One generic class replaces a subclass per entity: the table is the only thing
  * an entity has to supply, and `withContext` is inherited rather than overridden.
  * A repository can narrow or extend its filter through `TFilter`; it defaults to
- * {@link EntityFilter} with SQL extension values.
+ * {@link EntityFilter} with SQL extension values and `FilterCondition` values.
  *
  * Pages by the row id, which is the ordering an identity binding can assume; the
  * constructor also takes a `DrizzlePaging` spec for anything else.
@@ -31,7 +35,10 @@ type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<RowEntity<TTa
 export class PostgresRepository<
   TTable extends PgTable,
   TEntity extends Entity = RowEntity<TTable>,
-  TFilter extends EntityFilter<TEntity, SQL> = EntityFilter<TEntity, SQL>,
+  TFilter extends EntityFilter<TEntity, DrizzleFilterValue> = EntityFilter<
+    TEntity,
+    DrizzleFilterValue
+  >,
   TCursor = EntityId<TEntity>,
 > extends AbstractDrizzleRepository<TTable, TEntity, TFilter, TCursor, InferInsertModel<TTable>> {
   /**
@@ -51,7 +58,12 @@ export class PostgresRepository<
     table: TTable,
     paging: (table: TTable) => DrizzlePaging<TEntity, TCursor> = (table) =>
       pagingById<TEntity>(table) as DrizzlePaging<TEntity, TCursor>,
-  ): PostgresRepository<TTable, TEntity, TFilter & EntityFilter<TEntity, SQL>, TCursor> {
+  ): PostgresRepository<
+    TTable,
+    TEntity,
+    TFilter & EntityFilter<TEntity, DrizzleFilterValue>,
+    TCursor
+  > {
     return new PostgresRepository(db, table, paging(table));
   }
 

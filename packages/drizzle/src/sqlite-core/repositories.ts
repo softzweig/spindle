@@ -4,8 +4,9 @@ import type {
   EntityId,
   EntityInsert,
 } from "@softzweig/spindle-core/repository";
-import type { InferInsertModel, InferSelectModel, SQL } from "drizzle-orm";
+import type { InferInsertModel, InferSelectModel } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
+import type { DrizzleFilterValue } from "../filter.js";
 import {
   AbstractDrizzleRepository,
   type DrizzleDatabase,
@@ -14,7 +15,10 @@ import {
   type RowEntity,
 } from "../repository.js";
 
-type SqliteIdentityFilter<TTable extends SQLiteTable> = EntityFilter<RowEntity<TTable>, SQL>;
+type SqliteIdentityFilter<TTable extends SQLiteTable> = EntityFilter<
+  RowEntity<TTable>,
+  DrizzleFilterValue
+>;
 
 /**
  * SQLite binding for entities whose DTO is exactly their table row, so both
@@ -22,7 +26,7 @@ type SqliteIdentityFilter<TTable extends SQLiteTable> = EntityFilter<RowEntity<T
  * table constraint.
  *
  * A repository can narrow or extend its filter through `TFilter`; it defaults to
- * {@link EntityFilter} with SQL extension values.
+ * {@link EntityFilter} with SQL extension values and `FilterCondition` values.
  *
  * Pages by the row id, which is the ordering an identity binding can assume; the
  * constructor also takes a `DrizzlePaging` spec for anything else.
@@ -30,7 +34,10 @@ type SqliteIdentityFilter<TTable extends SQLiteTable> = EntityFilter<RowEntity<T
 export class SqliteRepository<
   TTable extends SQLiteTable,
   TEntity extends Entity = RowEntity<TTable>,
-  TFilter extends EntityFilter<TEntity, SQL> = EntityFilter<TEntity, SQL>,
+  TFilter extends EntityFilter<TEntity, DrizzleFilterValue> = EntityFilter<
+    TEntity,
+    DrizzleFilterValue
+  >,
   TCursor = EntityId<TEntity>,
 > extends AbstractDrizzleRepository<TTable, TEntity, TFilter, TCursor, InferInsertModel<TTable>> {
   /**
@@ -50,7 +57,12 @@ export class SqliteRepository<
     table: TTable,
     paging: (table: TTable) => DrizzlePaging<TEntity, TCursor> = (table) =>
       pagingById<TEntity>(table) as DrizzlePaging<TEntity, TCursor>,
-  ): SqliteRepository<TTable, TEntity, TFilter & EntityFilter<TEntity, SQL>, TCursor> {
+  ): SqliteRepository<
+    TTable,
+    TEntity,
+    TFilter & EntityFilter<TEntity, DrizzleFilterValue>,
+    TCursor
+  > {
     return new SqliteRepository(db, table, paging(table));
   }
 

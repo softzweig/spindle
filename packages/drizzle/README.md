@@ -21,13 +21,14 @@ filters is derived from the table.
 import {
   AbstractDrizzleRepository,
   type DrizzleDatabase,
+  type DrizzleFilterValue,
   pagingById,
 } from "@softzweig/spindle-drizzle";
 import type { EntityFilter, EntityId, EntityInsert } from "@softzweig/spindle-core/repository";
 import { assets } from "./schema.js";
 
 type Asset = typeof assets.$inferInsert;
-type AssetFilter = EntityFilter<Asset>;
+type AssetFilter = EntityFilter<Asset, DrizzleFilterValue>;
 
 export class AssetRepository extends AbstractDrizzleRepository<typeof assets, Asset, AssetFilter> {
   constructor(db: DrizzleDatabase) {
@@ -56,8 +57,8 @@ The base class implements `findMany`, `insert`, `patchWhere`, `deleteWhere` and
 The table is the first generic and the entity defaults to its row type, so an
 identity repository needs only name the table; a repository that maps rows to a
 domain entity names both. Each repository can narrow or extend its filter through
-the third generic, which defaults to `EntityFilter<TEntity, SQL>` so identity
-repositories need no filter wiring. The dialect factories accept the same generic,
+the third generic, which defaults to `EntityFilter<TEntity, DrizzleFilterValue>`
+so identity repositories need no filter wiring. The dialect factories accept the same generic,
 for example `PostgresRepository.of<typeof assets, SizeFilter>(db, assets)`. Override
 `idFilter` when the filter carries required fields beyond `id`.
 
@@ -161,6 +162,45 @@ Filter keys are entity property names and are resolved through the table
 columns. A scalar becomes `=`, an array becomes `in (...)`, `null` becomes
 `is null`, and an unknown property throws a `TypeError` instead of silently
 widening the query.
+
+A value can also be a condition, which compares the property by an operator instead of
+equality. The helpers wrap drizzle's own operators, so the clause is the one the driver
+defines and no dialect is reimplemented here:
+
+```ts
+import { between, ilike, isNotNull } from "@softzweig/spindle-drizzle";
+
+await assets.findMany({
+  key: ilike("%.png"),
+  size: between(1, 10),
+  note: isNotNull(),
+});
+```
+
+| Helper                    | Clause                         |
+| ------------------------- | ------------------------------ |
+| `eq(v)`, `ne(v)`          | `=`, `<>`                      |
+| `gt(v)`, `gte(v)`         | `>`, `>=`                      |
+| `lt(v)`, `lte(v)`         | `<`, `<=`                      |
+| `between(a, b)`           | `between a and b`              |
+| `notBetween(a, b)`        | `not between a and b`          |
+| `like(p)`, `notLike(p)`   | `like`, `not like`             |
+| `ilike(p)`, `notIlike(p)` | `ilike`, `not ilike`, Postgres |
+| `oneOf(vs)`, `noneOf(vs)` | `in (...)`, `not in (...)`     |
+| `isNotNull()`             | `is not null`                  |
+
+A `null` value already covers `is null`. Every helper comes from the package root, the flat
+surface drizzle uses for its own operators. `ilike` and `notIlike` are Postgres only: SQLite
+rejects them, and its `like` is already case insensitive for ASCII.
+
+Anything the helpers do not cover is `condition(...)` with any drizzle expression, for
+example a cast on the column before comparing it. A raw `SQL` value still works too, and
+keeps meaning the right-hand side of `=`.
+
+A condition applies wherever a filter does: `list` (the page filter included), `count`,
+`findOne`, `exists`, `patchWhere` and `deleteWhere`, since all of them translate the filter
+through the same `where`. Operators are a drizzle feature, so the shared repository contract
+stays equality only and `@softzweig/spindle-memory` does not implement them.
 
 ## Constraint failures
 
