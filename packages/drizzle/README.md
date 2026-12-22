@@ -156,6 +156,100 @@ await assets.transaction(async (context) => {
 transaction runner. Each repository in the map is rebound to the transaction
 context, and a nested call nests on the handle already in play.
 
+## Merging JSON
+
+`PostgresRepository.patch` and `patchWhere` can merge into `jsonb` and `json` columns
+instead of replacing their whole value. Wrap the field you want to merge with
+`mergeJson(...)`:
+
+```ts
+// metadata is currently { theme: "light", flags: ["draft"] }
+await documents.patch(id, {
+  metadata: mergeJson({ theme: "dark" }),
+});
+// metadata is now { theme: "dark", flags: ["draft"] }
+```
+
+The merge runs inside the `UPDATE`, so it reads the latest value stored in the row. Two
+concurrent patches that update different keys both survive instead of the second overwriting
+the first.
+
+`mergeJson` can also wrap the whole patch when updating several columns at once:
+
+```ts
+await documents.patch(
+  id,
+  mergeJson({
+    title: "Final", // regular columns are set normally
+    metadata: mergeJson({ theme: "dark" }), // merged into the existing object
+  }),
+);
+```
+
+Only objects wrapped in `mergeJson` are merged. Plain objects replace the existing value at
+their path, even when the whole patch is wrapped:
+
+```ts
+await documents.patch(id, mergeJson({ metadata: { theme: "dark" } }));
+// metadata becomes { theme: "dark" }
+```
+
+A merge is shallow by default: the patch's top-level keys overwrite the matching keys in
+the column, and a nested object replaces the existing value at that key. Wrap a nested
+object as well when it should be merged too:
+
+```ts
+// metadata = { profile: { name: "Ada", tags: ["math"] } }
+await documents.patch(id, {
+  metadata: mergeJson({
+    profile: mergeJson({ name: "Grace" }),
+  }),
+});
+// profile is now { name: "Grace", tags: ["math"] }
+```
+
+A nested `mergeJson` still merges with the existing value at its path when its parent plain
+object is replaced:
+
+```ts
+// metadata = { profile: { name: "Ada", shortcuts: { save: ["S"], "new.event": ["Ctrl+N"] } } }
+await documents.patch(id, {
+  metadata: mergeJson({
+    profile: {
+      shortcuts: mergeJson({ "new.event": ["N"] }),
+    },
+  }),
+});
+// metadata keeps its other keys. profile is replaced with { shortcuts: ... },
+// and shortcuts keeps its other keys: { save: ["S"], "new.event": ["N"] }
+```
+
+Pass `{ depth }` to a `mergeJson` to merge plain object levels beneath it without wrapping
+each one. The default is `1`; `Infinity` merges as deep as the patch goes. Nested
+`mergeJson` wrappers always merge their own object:
+
+```ts
+await documents.patch(id, {
+  metadata: mergeJson({ profile: { name: "Grace" } }, { depth: 2 }),
+});
+```
+
+Merging works on both `jsonb` and `json` columns. A `json` column is converted to `jsonb`
+for the merge and back again, so its formatting and key order follow PostgreSQL's `jsonb`
+rules. TypeScript checks each patch against the column's `$type` shape. Merges run on the
+repository's current database handle, so they participate in `transaction`.
+
+A `null` or otherwise non-object current value is treated as `{}` before merging.
+
+- `mergeJson` accepts objects only. Wrapping `null`, an array or a scalar throws
+  `TypeError`; patch the field directly to replace it.
+- Arrays, `null` and scalar values inside a merge replace the stored value as a whole.
+  Arrays are never merged or appended.
+- `mergeJson` cannot appear inside an array; doing so throws `TypeError`.
+- `undefined` properties are ignored at every level.
+- Circular objects, `bigint` and other values that cannot be serialized as JSON throw
+  `TypeError` before the query runs.
+
 ## Filters
 
 Filter keys are entity property names and are resolved through the table
