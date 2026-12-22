@@ -3,7 +3,7 @@ import { json, jsonb, pgTable, text } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pg-proxy";
 import { describe, expect, expectTypeOf, it, test } from "vitest";
 import type { Asset } from "../../../core/test/contract/repository.contract.js";
-import { type JsonPatch, mergeJson } from "../../src/pg-core/json.js";
+import { type JsonPatch, mergeJson, mergeJsonDeep } from "../../src/pg-core/json.js";
 import { PostgresRepository } from "../../src/pg-core/repositories.js";
 import { type CreatedAtCursor, pagingByCreatedAt, type RowEntity } from "../../src/repository.js";
 import { assets } from "../support/assets.js";
@@ -440,6 +440,28 @@ describe("PostgresRepository JSON merges", () => {
       JSON.stringify({ name: "Grace" }),
       "d_1",
     ]);
+  });
+
+  it("treats mergeJsonDeep as mergeJson with an infinite depth", async () => {
+    const queries: Query[] = [];
+    const repository = PostgresRepository.of(
+      createProxy(queries, () => [documentRow()]),
+      documents,
+    );
+
+    await repository.patch(
+      "d_1",
+      mergeJson({ metadata: mergeJsonDeep({ profile: { name: "Grace" } }) }),
+    );
+    await repository.patch(
+      "d_1",
+      mergeJson(
+        { metadata: mergeJson({ profile: { name: "Grace" } }) },
+        { depth: Number.POSITIVE_INFINITY },
+      ),
+    );
+
+    expect(queries[0]).toEqual(queries[1]);
   });
 
   it("merges a plain json column through patch with mergeJson", async () => {

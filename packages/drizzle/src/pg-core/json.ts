@@ -92,9 +92,69 @@ type ObjectChild = Readonly<{
   expression: SQL;
 }>;
 
-/** Wraps a JSON object as a merge operation for `patch` and `patchWhere`. */
+/**
+ * Wraps a JSON object as a merge operation for `patch` and `patchWhere`.
+ *
+ * Using this operation in conjunction  with `patch` and `patchWhere` allows for deep merging
+ * of JSON objects in PostgreSQL columns without the overarching possibility of major race
+ * conditions (chance is effectively zero, concurrent merges do NOT silently lose keys).*
+ * Under stricter isolation, a concurrent writer may fail with a serialization error and should
+ * be retried.
+ *
+ * _\* Backed by the [concurrent merge integration tests](https://github.com/softzweig/spindle/blob/main/packages/drizzle/test/pg-core/repositories.integration.test.ts)._
+ *
+ * @example
+ * ```ts
+ * // metadata is { theme: "light", flags: ["draft"] }
+ * await documents.patch(id, {
+ *   metadata: mergeJson({ theme: "dark" }),
+ * });
+ * // metadata is now { theme: "dark", flags: ["draft"] }
+ *
+ * // Nested wrappers merge at their own path; plain nested objects are replaced.
+ * await documents.patch(id, {
+ *   metadata: mergeJson({ profile: mergeJson({ name: "Grace" }) }),
+ * });
+ *
+ * // Merge nested objects without wrapping each one by raising the depth.
+ * await documents.patch(id, {
+ *   metadata: mergeJson({ profile: { name: "Grace" } }, { depth: 2 }),
+ * });
+ *
+ * // `Infinity` recurses through every nested object the patch touches.
+ * await documents.patch(id, {
+ *   metadata: mergeJson(
+ *     { profile: { links: { website: "https://grace.dev" } } },
+ *     { depth: Infinity },
+ *   ),
+ * });
+ *
+ * // Wrap the whole patch to merge several JSON columns at once.
+ * await documents.patch(
+ *   id,
+ *   mergeJson({ title: "Final", metadata: mergeJson({ theme: "dark" }) }),
+ * );
+ * ```
+ *
+ *
+ * @see {@link mergeJsonDeep} for an unbounded merge depth without options.
+ * @see [Read: How merging JSON works with \@softzweig/spindle-drizzle/pg-core](https://github.com/softzweig/spindle/tree/main/packages/drizzle#merging-json)
+ *
+ * @human
+ */
 export function mergeJson<const T>(value: T, options?: MergeJsonOptions): MergeJson<T> {
   return { [MERGE_JSON]: true, value, options };
+}
+
+/**
+ * Wraps a JSON object as a merge operation that recurses through every nested object.
+ *
+ * Shorthand for `mergeJson(value, { depth: Infinity })`.
+ *
+ * @see {@link mergeJson}
+ */
+export function mergeJsonDeep<const T>(value: T): MergeJson<T> {
+  return mergeJson(value, { depth: Number.POSITIVE_INFINITY });
 }
 
 /** Whether a value was created by {@link mergeJson}. */

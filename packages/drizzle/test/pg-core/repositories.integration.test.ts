@@ -467,6 +467,78 @@ describe("pg-core JSON merges", () => {
     expect(stored?.metadata).toEqual({ ...metadata(), theme: "dark", flags: ["reviewed"] });
   });
 
+  it.for([
+    { writers: 2, attempts: 5 },
+    { writers: 4, attempts: 3 },
+    { writers: 8, attempts: 2 },
+  ])(
+    "keeps $writers concurrent merges into a cold JSON column over $attempts attempts",
+    async ({ writers, attempts }) => {
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        await repository.patch("d_1", { extra: null });
+
+        await Promise.all(
+          Array.from({ length: writers }, (_, index) =>
+            repository.patch(
+              "d_1",
+              mergeJson({ extra: mergeJson({ [`attempt_${attempt}_${index}`]: index }) }),
+            ),
+          ),
+        );
+
+        const stored = await repository.findById("d_1");
+        const expected = Object.fromEntries(
+          Array.from({ length: writers }, (_, index): [string, number] => [
+            `attempt_${attempt}_${index}`,
+            index,
+          ]),
+        );
+
+        expect(stored?.extra).toEqual(expected);
+      }
+    },
+  );
+
+  it.for([
+    { writers: 2, rounds: 5 },
+    { writers: 4, rounds: 3 },
+    { writers: 8, rounds: 2 },
+  ])(
+    "keeps $writers concurrent deep merges into a warm JSON column over $rounds rounds",
+    async ({ writers, rounds }) => {
+      await repository.patch("d_1", {
+        extra: { keep: true, nested: { open: true } },
+      });
+
+      for (let round = 0; round < rounds; round++) {
+        await Promise.all(
+          Array.from({ length: writers }, (_, index) =>
+            repository.patch(
+              "d_1",
+              mergeJson({
+                extra: mergeJson({
+                  nested: mergeJson({ [`round_${round}_${index}`]: index }),
+                }),
+              }),
+            ),
+          ),
+        );
+      }
+
+      const stored = await repository.findById("d_1");
+      const nested = Object.fromEntries(
+        Array.from({ length: rounds }, (_, round) =>
+          Array.from({ length: writers }, (_, index): [string, number] => [
+            `round_${round}_${index}`,
+            index,
+          ]),
+        ).flat(),
+      );
+
+      expect(stored?.extra).toEqual({ keep: true, nested: { open: true, ...nested } });
+    },
+  );
+
   it("rolls a JSON merge back with its transaction", async () => {
     await expect(
       repository.transaction(async (context) => {
