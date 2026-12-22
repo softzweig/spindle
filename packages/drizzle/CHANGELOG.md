@@ -1,5 +1,12 @@
 # @softzweig/spindle-drizzle
 
+## 0.5.1
+
+### Patch Changes
+
+- [`380f1b6`](https://github.com/softzweig/spindle/commit/380f1b69090e5cd50c55b2c211503d5a722259a9) Thanks [@vinznt](https://github.com/vinznt)! - Add `mergeJsonDeep(value)`, a shorthand for `mergeJson(value, { depth: Infinity })` that
+  recursively merges every nested object in a JSON patch.
+
 ## 0.5.0
 
 ### Minor Changes
