@@ -1,5 +1,31 @@
 # @softzweig/spindle-drizzle
 
+## 0.5.0
+
+### Minor Changes
+
+- [#34](https://github.com/softzweig/spindle/pull/34) [`433025f`](https://github.com/softzweig/spindle/commit/433025ff79ce93e864cda9cb93736cc028adb4d3) Thanks [@vinznt](https://github.com/vinznt)! - Add the `mergeJson` patch operator to `PostgresRepository`. `patch` and `patchWhere` accept
+  `mergeJson(...)` values that merge into `jsonb` and `json` columns inside the PostgreSQL
+  `UPDATE` statement. The merge reads the current value in the database, so concurrent patches
+  of the same row do not overwrite each other's keys. A plain `json` column is cast to `jsonb`
+  for the merge and back.
+  
+  ```ts
+  await documents.patch(id, mergeJson({ metadata: mergeJson({ theme: "dark" }) }));
+  ```
+  
+  `mergeJson` wraps the whole patch or a single JSON field value. Only objects wrapped in
+  `mergeJson` are merged; plain objects replace the existing value at their path. A nested
+  `mergeJson` still merges with the existing value at its path, even inside a replaced plain
+  object. An explicit `{ depth }` merges additional plain object levels beneath that wrapper
+  (default `1`, `Infinity` for all levels). A `null` or non-object current value is treated
+  as an empty object.
+  
+  Inside a merged object, `null`, arrays and scalars replace values wholesale, while
+  `undefined` properties are omitted. Merging a non-object field value, placing `mergeJson`
+  inside an array, or merging a non-serializable value throws `TypeError`, and a wrapped patch
+  can still replace a JSON column with `null`, an array or a scalar.
+
 ## 0.4.0
 
 ### Minor Changes
