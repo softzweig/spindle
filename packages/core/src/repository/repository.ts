@@ -1,5 +1,5 @@
 import type { Transactional, TransactionalContext } from "../transactional.js";
-import type { ListRequest, Page } from "./pagination.js";
+import type { Page, PageRequest } from "./pagination.js";
 
 /**
  * What a repository hands a transaction callback, and what a service can assert on.
@@ -48,7 +48,6 @@ export interface Repository<
   TEntity extends Entity,
   TContext extends RepositoryContext = RepositoryContext,
   TFilter extends EntityFilter<TEntity> = EntityFilter<TEntity>,
-  TCursor = EntityId<TEntity>,
 > extends Transactional<TContext> {
   // Lookups
 
@@ -61,8 +60,13 @@ export interface Repository<
   /** Finds entities matching the given filter. */
   findMany(filter: Readonly<TFilter & { limit?: number }>): Promise<TEntity[]>;
 
-  /** Lists one page of entities matching `filter`, in the repository's cursor order. */
-  list(request: Readonly<ListRequest<TFilter, TCursor>>): Promise<Page<TEntity, TCursor>>;
+  /**
+   * Lists one page of entities matching `where`, in `orderBy` order.
+   *
+   * The order falls back to the repository's default, then to `id` ascending. `nextCursor`
+   * is opaque; replaying it with a different order is rejected.
+   */
+  paginate(request: Readonly<PageRequest<TEntity, TFilter>>): Promise<Page<TEntity>>;
 
   /** Finds a single entity matching the given filter. Returns `null` if not found. */
   findOne(filter: Readonly<TFilter>): Promise<TEntity | null>;

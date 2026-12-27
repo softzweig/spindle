@@ -4,6 +4,8 @@
   "exclude": ["dist", "node_modules", "src/**/*.test.ts"],
   "compilerOptions": {
     "rootDir": "src",
-    "outDir": "dist"
+    "outDir": "dist",
+    // `Buffer` encodes the opaque page cursor.
+    "types": ["node"]
   }
 }

@@ -1,5 +1,15 @@
 import { BaseTransactional, type TransactionRunner } from "../transactional.js";
-import { type ListRequest, type Page, type Paging, toPage } from "./pagination.js";
+import {
+  decodeCursor,
+  encodeCursor,
+  type FetchPageRequest,
+  type OrderBy,
+  type Page,
+  type PageRequest,
+  type ResolvedOrder,
+  resolveOrder,
+  toPage,
+} from "./pagination.js";
 import { RepositoryError } from "./repository.error.js";
 import type {
   Entity,
@@ -13,7 +23,7 @@ import type {
 
 /**
  * Base for every repository: implements the id lookups and the paging arithmetic once, so
- * an adapter only has to describe how to query rows and how a row becomes its cursor.
+ * an adapter only has to describe how to query rows in a resolved order.
  *
  * `findMany`, `insert`, `patchWhere`, `deleteWhere` and `fetchPage` stay abstract, they are
  * the parts that genuinely differ per backend; the transaction plumbing comes from
@@ -23,27 +33,28 @@ export abstract class AbstractRepository<
     TEntity extends Entity,
     TContext extends RepositoryContext = RepositoryContext,
     TFilter extends EntityFilter<TEntity> = EntityFilter<TEntity>,
-    TCursor = EntityId<TEntity>,
   >
   extends BaseTransactional<TContext>
-  implements Repository<TEntity, TContext, TFilter, TCursor>
+  implements Repository<TEntity, TContext, TFilter>
 {
-  /** How this repository pages, as handed to the constructor. */
-  protected readonly paging: Paging<TEntity, TCursor>;
+  /** The order a page walks in when its request does not name one. */
+  protected readonly orderBy: OrderBy<TEntity> | undefined;
 
   /**
-   * @param context The context this repository is bound to.
-   * @param createTransaction The runner transactions are opened with.
-   * @param paging How a row becomes the cursor that resumes after it. Paging by an id is
-   *   `{ read: (entity) => entity.id }`; a cursor that carries more is read the same way.
+   * @param options.context The context this repository is bound to.
+   * @param options.createTransaction The runner transactions are opened with.
+   * @param options.orderBy The order a page walks in when a request does not name one;
+   *   `id` ascending when omitted.
    */
   constructor(
-    context: TContext,
-    createTransaction: TransactionRunner<TContext>,
-    paging: Paging<TEntity, TCursor>,
+    options: Readonly<{
+      context: TContext;
+      createTransaction: TransactionRunner<TContext>;
+      orderBy?: OrderBy<TEntity>;
+    }>,
   ) {
-    super(context, createTransaction);
-    this.paging = paging;
+    super(options.context, options.createTransaction);
+    this.orderBy = options.orderBy;
   }
 
   abstract findMany(filter: Readonly<TFilter & { limit?: number }>): Promise<TEntity[]>;
@@ -57,34 +68,40 @@ export abstract class AbstractRepository<
   abstract idFilter(ids: readonly EntityId<TEntity>[]): TFilter;
 
   /**
-   * One page of rows, in the order the repository pages in.
+   * One page of rows, in the order the request resolved to.
    *
-   * The rows come back unsliced and in cursor order; {@link toPage} slices them into the
+   * The rows come back unsliced and in that order; {@link toPage} slices them into the
    * page its caller asked for.
    */
   protected abstract fetchPage(
-    filter: Readonly<TFilter> | undefined,
-    cursor: TCursor | undefined,
-    limit: number,
+    request: Readonly<FetchPageRequest<TEntity, TFilter>>,
   ): Promise<TEntity[]>;
 
   /**
-   * One page of entities, and the cursor that continues it.
+   * One page of entities, and the opaque token that continues it.
    *
-   * @see {@link Repository.list}
+   * @see {@link Repository.paginate}
    */
-  async list(request: Readonly<ListRequest<TFilter, TCursor>>): Promise<Page<TEntity, TCursor>> {
-    const { limit, cursor, filter } = request;
+  async paginate(request: Readonly<PageRequest<TEntity, TFilter>>): Promise<Page<TEntity>> {
+    const { limit, cursor, where, orderBy } = request;
 
     // A page of nothing is a caller mistake, and slicing by a fraction or a NaN hides it.
     if (!Number.isInteger(limit) || limit < 1) {
       throw new RangeError(`page limit must be a positive integer, got ${limit}`);
     }
 
-    // The one row past the page is what tells a full page from the last one.
-    const rows = await this.fetchPage(filter, cursor, limit + 1);
+    const order = resolveOrder(orderBy, this.orderBy);
+    const after = cursor === undefined ? undefined : cursorValues(cursor, order);
 
-    return toPage(rows, limit, this.paging.read);
+    // The one row past the page is what tells a full page from the last one.
+    const rows = await this.fetchPage({ where, order, after, limit: limit + 1 });
+
+    return toPage(rows, limit, (row) =>
+      encodeCursor(
+        order,
+        order.map(({ key }) => row[key]),
+      ),
+    );
   }
 
   async patch(id: EntityId<TEntity>, patch: EntityPatch<TEntity>): Promise<TEntity> {
@@ -132,4 +149,26 @@ export abstract class AbstractRepository<
     if (ids.length === 0) return [];
     return this.findMany(this.idFilter(ids));
   }
+}
+
+/**
+ * The values a continued page resumes after.
+ *
+ * A token read in a different order than the one requested is a caller mistake: its values
+ * point at a place that means something else in this order.
+ */
+function cursorValues<TEntity extends Entity>(
+  cursor: string,
+  order: ResolvedOrder<TEntity>,
+): readonly unknown[] {
+  const decoded = decodeCursor(cursor);
+  const sameOrder =
+    decoded.order.length === order.length &&
+    decoded.order.every(({ key, direction }, index) => {
+      return order[index]?.direction === direction && String(order[index].key) === key;
+    });
+
+  if (!sameOrder) throw new TypeError("cursor does not match the requested orderBy");
+
+  return decoded.values;
 }

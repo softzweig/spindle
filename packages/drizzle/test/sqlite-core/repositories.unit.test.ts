@@ -2,7 +2,7 @@ import type { Page } from "@softzweig/spindle-core/repository";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { drizzle } from "drizzle-orm/sqlite-proxy";
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { type CreatedAtCursor, pagingByCreatedAt, type RowEntity } from "../../src/repository.js";
+import type { RowEntity } from "../../src/repository.js";
 import { SqliteRepository } from "../../src/sqlite-core/repositories.js";
 
 const notes = sqliteTable("notes", {
@@ -12,6 +12,7 @@ const notes = sqliteTable("notes", {
 });
 
 type Note = { readonly id: string; readonly body: string; readonly createdAt: Date };
+type NoteFilter = { readonly body?: string };
 
 /** A sqlite-proxy connection that records the statements it runs and answers with no rows. */
 const createProxy = (queries: string[] = []) =>
@@ -22,13 +23,13 @@ const createProxy = (queries: string[] = []) =>
   });
 
 describe("SqliteRepository.of", () => {
-  it("takes the entity and cursor from the paging spec", () => {
-    const repository = SqliteRepository.of(createProxy(), notes, pagingByCreatedAt<Note>);
+  it("keeps a narrowed entity and its default order", () => {
+    const repository = SqliteRepository.of<typeof notes, NoteFilter, Note>(createProxy(), notes, {
+      orderBy: { createdAt: "desc" },
+    });
 
     expectTypeOf(repository.findMany).returns.toEqualTypeOf<Promise<Note[]>>();
-    expectTypeOf(repository.list).returns.toEqualTypeOf<
-      Promise<Page<Note, CreatedAtCursor<Note>>>
-    >();
+    expectTypeOf(repository.paginate).returns.toEqualTypeOf<Promise<Page<Note>>>();
   });
 
   it("defaults to the row itself instead of widening it with `Entity`", () => {
@@ -44,11 +45,13 @@ describe("SqliteRepository.of", () => {
     expectTypeOf<RowEntity<typeof keys>>().toHaveProperty("id").toEqualTypeOf<string | number>();
   });
 
-  it("pages in the order its paging spec declares", async () => {
+  it("pages in the default order the options declare", async () => {
     const queries: string[] = [];
-    const repository = SqliteRepository.of(createProxy(queries), notes, pagingByCreatedAt<Note>);
+    const repository = SqliteRepository.of(createProxy(queries), notes, {
+      orderBy: { createdAt: "desc" },
+    });
 
-    await repository.list({ limit: 1 });
+    await repository.paginate({ limit: 1 });
 
     expect(queries[0]).toContain('order by "notes"."created_at" desc, "notes"."id" desc');
   });

@@ -6,9 +6,11 @@ import {
   type EntityId,
   type EntityInsert,
   type EntityPatch,
-  type Paging,
+  type FetchPageRequest,
+  type OrderBy,
   type RepositoryContext,
   RepositoryError,
+  type ResolvedOrder,
 } from "@softzweig/spindle-core/repository";
 import { TRANSACTION_EXECUTOR } from "@softzweig/spindle-core/transactional";
 import deepEqual from "fast-deep-equal";
@@ -24,31 +26,21 @@ export interface MemoryContext<TEntity extends Entity = Entity> extends Reposito
 }
 
 /**
- * How an in-memory repository pages: the cursor of a row and, when those cursors do not
- * order themselves, how two of them compare.
- */
-export type MemoryPaging<TEntity extends Entity, TCursor = EntityId<TEntity>> = Paging<
-  TEntity,
-  TCursor
-> &
-  Readonly<{
-    /** Orders two cursors, negative when `left` comes first; scalars order themselves. */
-    compare?(left: TCursor, right: TCursor): number;
-  }>;
-
-/**
  * How a row may record when it was written: a date, an ISO string or an epoch number.
  *
  * Each orders correctly among its own kind, which is all paging asks of it.
  */
 export type CreatedAtValue = Date | string | number;
 
-/** The cursor for paging newest first: when a row was written, and its id to break ties. */
-export type CreatedAtCursor<TEntity extends Entity & Readonly<{ createdAt: CreatedAtValue }>> =
-  Readonly<{
-    createdAt: TEntity["createdAt"];
-    id: EntityId<TEntity>;
-  }>;
+/** Options a memory repository is built with. */
+export type MemoryRepositoryOptions<TEntity extends Entity> = Readonly<{
+  /**
+   * The order a page walks in when a request does not name one; `id` ascending when
+   * omitted. The `id` is appended as the tie-breaker with the direction of the last key,
+   * so a default that repeats values still walks every row once.
+   */
+  orderBy?: OrderBy<TEntity>;
+}>;
 
 /**
  * A repository over rows held in process memory.
@@ -69,11 +61,7 @@ export type CreatedAtCursor<TEntity extends Entity & Readonly<{ createdAt: Creat
 export class MemoryRepository<
   TEntity extends Entity,
   TFilter extends EntityFilter<TEntity> = EntityFilter<TEntity>,
-  TCursor = EntityId<TEntity>,
-> extends AbstractRepository<TEntity, MemoryContext<TEntity>, TFilter, TCursor> {
-  /** Orders two cursors; {@link compareValues} unless the paging supplies one. */
-  private readonly compare: (left: TCursor, right: TCursor) => number;
-
+> extends AbstractRepository<TEntity, MemoryContext<TEntity>, TFilter> {
   /**
    * A repository that pages by id, the ordering every entity is guaranteed to have.
    *
@@ -83,7 +71,7 @@ export class MemoryRepository<
     TEntity extends Entity,
     TFilter extends EntityFilter<TEntity> = EntityFilter<TEntity>,
   >(store?: MemoryStore<TEntity>): MemoryRepository<TEntity, TFilter> {
-    return new MemoryRepository<TEntity, TFilter>({ read: (entity) => entity.id }, store);
+    return new MemoryRepository<TEntity, TFilter>({}, store);
   }
 
   /**
@@ -97,33 +85,28 @@ export class MemoryRepository<
   static byCreatedAt<
     TEntity extends Entity & Readonly<{ createdAt: CreatedAtValue }>,
     TFilter extends EntityFilter<TEntity> = EntityFilter<TEntity>,
-  >(store?: MemoryStore<TEntity>): MemoryRepository<TEntity, TFilter, CreatedAtCursor<TEntity>> {
-    return new MemoryRepository<TEntity, TFilter, CreatedAtCursor<TEntity>>(
-      {
-        read: (entity) => ({ createdAt: entity.createdAt, id: entity.id }),
-        compare: (left, right) =>
-          compareValues(right.createdAt, left.createdAt) || compareValues(right.id, left.id),
-      },
+  >(store?: MemoryStore<TEntity>): MemoryRepository<TEntity, TFilter> {
+    return new MemoryRepository<TEntity, TFilter>(
+      { orderBy: { createdAt: "desc" } as OrderBy<TEntity> },
       store,
     );
   }
 
   /**
-   * @param paging How pages are ordered and where they resume.
+   * @param options.orderBy The order a page walks in when a request does not name one;
+   *   `id` ascending when omitted.
    * @param store The store the repository starts on; a fresh one when omitted.
    */
   constructor(
-    paging: MemoryPaging<TEntity, TCursor>,
+    options: MemoryRepositoryOptions<TEntity> = {},
     store: MemoryStore<TEntity> = new MemoryStore<TEntity>(),
   ) {
-    super(
-      { [TRANSACTION_EXECUTOR]: store, store, isInTransaction: false },
-      (context, work) =>
+    super({
+      context: { [TRANSACTION_EXECUTOR]: store, store, isInTransaction: false },
+      createTransaction: (context, work) =>
         context.store.transaction(async () => work({ ...context, isInTransaction: true })),
-      paging,
-    );
-
-    this.compare = paging.compare ?? compareValues;
+      orderBy: options.orderBy,
+    });
   }
 
   /** The store this repository reads and writes. */
@@ -177,25 +160,29 @@ export class MemoryRepository<
   }
 
   /**
-   * The rows of one page, in the order {@link compare} defines.
+   * The rows of one page, in the order the request resolved to.
    *
    * Sorting happens per call, which is fine for the sizes a test holds; a repository
    * that pages far larger sets should keep its rows ordered on write.
    */
   protected override async fetchPage(
-    filter: Readonly<TFilter> | undefined,
-    cursor: TCursor | undefined,
-    limit: number,
+    request: Readonly<FetchPageRequest<TEntity, TFilter>>,
   ): Promise<TEntity[]> {
-    const { compare } = this;
-    const { read } = this.paging;
+    const { where, order, after, limit } = request;
+    const matched = this.store.all.filter(
+      (entity) => where === undefined || this.matches(entity, where),
+    );
 
-    const matched = this.store.all
-      .filter((entity) => filter === undefined || this.matches(entity, filter))
-      .filter((entity) => cursor === undefined || compare(read(entity), cursor) > 0)
-      .sort((left, right) => compare(read(left), read(right)));
+    for (const { key } of order) {
+      if (matched.some((entity) => !Object.hasOwn(entity, key))) {
+        throw new TypeError(`orderBy property "${String(key)}" has no matching field`);
+      }
+    }
 
-    return matched.slice(0, limit);
+    return matched
+      .filter((entity) => after === undefined || compareToCursor(entity, order, after) > 0)
+      .sort((left, right) => compareRows(left, right, order))
+      .slice(0, limit);
   }
 
   /**
@@ -236,22 +223,48 @@ function hasClause(filter: Readonly<Record<string, unknown>>): boolean {
   return Object.values(filter).some((value) => value !== undefined);
 }
 
+/** Orders two rows by a resolved order, negative when `left` comes first. */
+function compareRows<TEntity extends Entity>(
+  left: TEntity,
+  right: TEntity,
+  order: ResolvedOrder<TEntity>,
+): number {
+  for (const { key, direction } of order) {
+    const result = compareValues(left[key], right[key]);
+
+    if (result !== 0) return direction === "desc" ? -result : result;
+  }
+
+  return 0;
+}
+
+/** Orders a row against a cursor position, negative when the row comes before it. */
+function compareToCursor<TEntity extends Entity>(
+  entity: TEntity,
+  order: ResolvedOrder<TEntity>,
+  after: readonly unknown[],
+): number {
+  for (const [index, { key, direction }] of order.entries()) {
+    const result = compareValues(entity[key], after[index]);
+
+    if (result !== 0) return direction === "desc" ? -result : result;
+  }
+
+  return 0;
+}
+
 /**
  * Orders two values the way SQL orders the columns they came from: strings
- * lexicographically, numbers numerically, dates chronologically.
- *
- * A cursor that carries more than one value has no natural order, so those repositories
- * pass their own {@link MemoryPaging.compare}.
+ * lexicographically, numbers numerically, dates chronologically, booleans false first.
  */
 function compareValues(left: unknown, right: unknown): number {
   if (left === right) return 0;
   if (typeof left === "number" && typeof right === "number") return left < right ? -1 : 1;
   if (typeof left === "string" && typeof right === "string") return left < right ? -1 : 1;
+  if (typeof left === "boolean" && typeof right === "boolean") return left ? 1 : -1;
   if (left instanceof Date && right instanceof Date) {
-    if (left.getTime() === right.getTime()) return 0;
-
-    return left.getTime() < right.getTime() ? -1 : 1;
+    return compareValues(left.getTime(), right.getTime());
   }
 
-  throw new TypeError("composite cursors need a comparator");
+  throw new TypeError("orderBy values must be strings, numbers, booleans or dates");
 }

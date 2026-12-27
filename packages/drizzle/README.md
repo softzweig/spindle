@@ -13,16 +13,14 @@ and SQL types. The tested ranges are in `peerDependencies`.
 
 ## Usage
 
-Extend `AbstractDrizzleRepository` and supply the table, the two mappers, how ids
-become a filter, and how the repository pages. The column map used to translate
-filters is derived from the table.
+Extend `AbstractDrizzleRepository` and supply the table, the two mappers and how ids
+become a filter. The column map used to translate filters is derived from the table.
 
 ```ts
 import {
   AbstractDrizzleRepository,
   type DrizzleDatabase,
   type DrizzleFilterValue,
-  pagingById,
 } from "@softzweig/spindle-drizzle";
 import type { EntityFilter, EntityId, EntityInsert } from "@softzweig/spindle-core/repository";
 import { assets } from "./schema.js";
@@ -32,8 +30,8 @@ type AssetFilter = EntityFilter<Asset, DrizzleFilterValue>;
 
 export class AssetRepository extends AbstractDrizzleRepository<typeof assets, Asset, AssetFilter> {
   constructor(db: DrizzleDatabase) {
-    // Pages by the row id; pass your own DrizzlePaging for anything else.
-    super(db, assets, pagingById(assets));
+    // Pages by the row id by default; pass { orderBy } to declare another default order.
+    super(db, assets);
   }
 
   protected toDto(row: typeof assets.$inferSelect): Asset {
@@ -52,7 +50,7 @@ export class AssetRepository extends AbstractDrizzleRepository<typeof assets, As
 
 The base class implements `findMany`, `insert`, `patchWhere`, `deleteWhere` and
 `count` through drizzle. `findOne`, `findById`, `findByIds`, `patch`, `delete`,
-`exists` and `transaction` come from `AbstractRepository`.
+`exists`, `paginate` and `transaction` come from `AbstractRepository`.
 
 The table is the first generic and the entity defaults to its row type, so an
 identity repository needs only name the table; a repository that maps rows to a
@@ -71,10 +69,16 @@ import { SqliteRepository } from "@softzweig/spindle-drizzle/sqlite-core";
 const assets = PostgresRepository.of(db, assetsTable);
 ```
 
-`of` also takes the paging spec, and its entity type flows into the repository: a spec
-typed for a narrower entity, `pagingById<Asset>` for instance, produces a repository of
-`Asset` rather than of the row widened by `Entity`. Without one it pages by the row id and
-the entity is the table's own row.
+`of` also takes an options object with a default `orderBy`, so a repository whose pages
+should walk newest first declares that once:
+
+```ts
+const newest = PostgresRepository.of(db, assetsTable, { orderBy: { createdAt: "desc" } });
+```
+
+Without one the repository pages by the row id and the entity is the table's own row. A
+repository of a narrower entity names it explicitly:
+`PostgresRepository.of<typeof assets, AssetFilter, Asset>(db, assets)`.
 
 An identity repository takes the table's `$inferInsert` shape, so a column the database
 generates, a serial id or a `defaultNow()` timestamp, can be left out of `insert` and comes
@@ -83,55 +87,42 @@ entity's own insert shape instead.
 
 ## Pagination
 
-`list` returns one page and the cursor that continues it. A repository declares how its
-pages are ordered and read by passing a `DrizzlePaging` to `super`; `pagingById` covers the
-common case of paging by the row id, and `pagingByCreatedAt` the one of paging newest first:
+`paginate` returns one page and the opaque token that continues it. A request names the
+`where` clause, the `limit`, the `cursor` and, when it differs from the repository's default
+order, the `orderBy`:
 
 ```ts
-import {
-  AbstractDrizzleRepository,
-  type CreatedAtCursor,
-  type DrizzleDatabase,
-  pagingByCreatedAt,
-} from "@softzweig/spindle-drizzle";
+const page = await assets.paginate({ where: { size: 20 }, limit: 20, orderBy: { key: "asc" } });
+const next = await assets.paginate({
+  where: { size: 20 },
+  limit: 20,
+  orderBy: { key: "asc" },
+  cursor: page.nextCursor ?? undefined,
+});
+```
 
-class NewestAssets extends AbstractDrizzleRepository<
-  typeof assets,
-  Asset,
-  AssetFilter,
-  CreatedAtCursor<Asset>
-> {
+A repository's default order is passed to `super` (or to `of`) as `{ orderBy }`, which is
+what an adapter wants when one order should apply unless a request says otherwise:
+
+```ts
+import { AbstractDrizzleRepository, type DrizzleDatabase } from "@softzweig/spindle-drizzle";
+
+class NewestAssets extends AbstractDrizzleRepository<typeof assets, Asset, AssetFilter> {
   constructor(db: DrizzleDatabase) {
     // Orders by createdAt, newest first, with the id breaking ties.
-    super(db, assets, pagingByCreatedAt(assets));
+    super(db, assets, { orderBy: { createdAt: "desc" } });
   }
 }
 ```
 
-A paging spec is just `keys` and `read`, so anything else is declared the same way:
-
-```ts
-super(db, assets, {
-  keys: [
-    { column: assets.size, direction: "desc", of: (cursor) => cursor.size },
-    { column: assets.id, direction: "desc", of: (cursor) => cursor.id },
-  ],
-  read: (asset) => ({ size: asset.size, id: asset.id }),
-});
-```
-
-`keys` is the order, narrowest first, and `read` builds the cursor a row hands to the next
-page. The `order by` and the keyset `where` are derived from them, so a page resumes after
-its last row instead of skipping or repeating rows that share a leading key. The cursor type
-is the fourth generic and defaults to `EntityId<TEntity>`.
-
-```ts
-const page = await assets.list({ limit: 20, filter: { size: 20 } });
-const next = await assets.list({ limit: 20, cursor: page.nextCursor ?? undefined });
-```
-
-`nextCursor` is `null` on the last page. The repository asks the database for one row more
-than the page holds, which is what tells a full page from the last one without a count.
+Every `orderBy` key must name a column of the table. Keys apply in the order they are given,
+and the `id` is appended as the tie-breaker with the direction of the last key unless the
+order names it. The `order by` and the keyset `where` are derived from the resolved order,
+so a page resumes after its last row instead of skipping or repeating rows that share a
+leading key. The cursor is an opaque token carrying the resolved order and the last row's
+sort values; a token replayed with a different order is rejected. `nextCursor` is `null` on
+the last page. The repository asks the database for one row more than the page holds, which
+is what tells a full page from the last one without a count.
 
 This package runs the same repository contract as `@softzweig/spindle-memory`
 (`packages/core/test/contract`) against PGlite and libSQL, so the adapters stay
@@ -299,10 +290,11 @@ Anything the helpers do not cover is `condition(...)` with any drizzle expressio
 example a cast on the column before comparing it. A raw `SQL` value still works too, and
 keeps meaning the right-hand side of `=`.
 
-A condition applies wherever a filter does: `list` (the page filter included), `count`,
-`findOne`, `exists`, `patchWhere` and `deleteWhere`, since all of them translate the filter
-through the same `where`. Operators are a drizzle feature, so the shared repository contract
-stays equality only and `@softzweig/spindle-memory` does not implement them.
+A condition applies wherever a filter does: `paginate` (the page `where` included),
+`count`, `findOne`, `exists`, `patchWhere` and `deleteWhere`, since all of them translate
+the filter through the same `where`. Operators are a drizzle feature, so the shared
+repository contract stays equality only and `@softzweig/spindle-memory` does not implement
+them.
 
 ## Constraint failures
 

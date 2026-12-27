@@ -67,36 +67,35 @@ await largeAssets.findMany({ minimumSize: 100 });
 
 ## Pagination
 
-`list` returns one page and the cursor that continues it. A repository says how its rows
-become cursors, and in which order, through the first constructor argument:
+`paginate` returns one page and the opaque token that continues it. A request names the
+`where` clause, the `limit`, the `cursor` and, when it differs from the repository's default
+order, the `orderBy`:
 
 ```ts
 import { MemoryRepository } from "@softzweig/spindle-memory";
 
-// Pages by id.
+// Pages by id by default.
 const assets = MemoryRepository.byId<Asset, AssetFilter>();
 
 // Pages newest first, the id breaking ties.
 const latest = MemoryRepository.byCreatedAt<Asset, AssetFilter>();
 
-// Anything else is a cursor of your own.
-const newest = new MemoryRepository<Asset, AssetFilter, number>({
-  read: (asset) => asset.size,
-  compare: (left, right) => right - left,
+const page = await assets.paginate({ limit: 10, orderBy: { size: "desc" } });
+const next = await assets.paginate({
+  limit: 10,
+  orderBy: { size: "desc" },
+  cursor: page.nextCursor ?? undefined,
 });
 ```
 
-`read` takes the cursor of a row and `compare` orders two cursors; without one, cursors
-are ordered as the values SQL compares, strings lexicographically and numbers numerically.
-A cursor that carries more than one value needs a `compare` of its own. The page filter and
-the sort are both built on the two, so a page resumes after its last row instead of
-skipping or repeating one, and `list` asks for one row more than the page holds, which is
-what tells a full page from the last one.
-
-```ts
-const page = await assets.list({ limit: 10 });
-const next = await assets.list({ limit: 10, cursor: page.nextCursor ?? undefined });
-```
+Any non-nullable scalar field of a row can be ordered by: strings order lexicographically,
+numbers numerically, dates chronologically and booleans false first, the way SQL orders the
+columns they came from. The `id` is appended as the tie-breaker with the direction of the
+last key unless the order names it, so a page resumes after its last row instead of skipping
+or repeating one. A default order is passed to the constructor as `{ orderBy }`. `paginate`
+asks for one row more than the page holds, which is what tells a full page from the last
+one, and the cursor is an opaque token that carries the resolved order with the last row's
+sort values.
 
 ## Transactions
 
@@ -111,8 +110,8 @@ covers all of them:
 import { MemoryRepository, MemoryStore } from "@softzweig/spindle-memory";
 
 const store = new MemoryStore<Asset>();
-const writer = new MemoryRepository<Asset, AssetFilter>(store);
-const reader = new MemoryRepository<Asset, AssetFilter>(store);
+const writer = new MemoryRepository<Asset, AssetFilter>({}, store);
+const reader = new MemoryRepository<Asset, AssetFilter>({}, store);
 ```
 
 Separate stores are independent, so each repository is a clean slate for the next

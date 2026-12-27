@@ -5,8 +5,10 @@ import {
   type EntityId,
   type EntityInsert,
   type EntityPatch,
-  type Paging,
+  type FetchPageRequest,
+  type OrderBy,
   type RepositoryContext,
+  type SortDirection,
 } from "@softzweig/spindle-core/repository";
 import { TRANSACTION_EXECUTOR } from "@softzweig/spindle-core/transactional";
 import {
@@ -111,129 +113,76 @@ export interface DrizzleContext extends RepositoryContext {
   readonly [TRANSACTION_EXECUTOR]: DrizzleDatabase;
 }
 
-/**
- * One key of a paging order: the column compared, the direction it is walked in, and how
- * to read that column's value back out of a cursor.
- */
-export type DrizzleCursorKey<TCursor> = Readonly<{
+/** One key of a page order: the column and the direction it is walked in. */
+type SqlSort = Readonly<{
   column: Column;
-  /** The part of `cursor` that is compared against {@link column}. */
-  of(cursor: TCursor): unknown;
-  direction?: "asc" | "desc";
+  direction: SortDirection;
 }>;
 
-/**
- * How a drizzle repository pages: the columns its order is built from, narrowest first, and
- * how a row becomes the cursor that resumes after it.
- *
- * `TCursor` defaults to the row id; a cursor that carries more, a timestamp paired with an
- * id for instance, is a type of its own and `read` has to match it.
- */
-export type DrizzlePaging<TEntity extends Entity, TCursor = EntityId<TEntity>> = Paging<
-  TEntity,
-  TCursor
-> &
-  Readonly<{
-    keys: readonly [DrizzleCursorKey<TCursor>, ...DrizzleCursorKey<TCursor>[]];
-  }>;
-
-/**
- * How a table may store when a row was written: a date, an ISO string or an epoch number.
- *
- * Each orders correctly in its own column, which is all paging asks of it.
- */
-export type CreatedAtValue = Date | string | number;
-
-/** An entity that records when it was written, which is what {@link pagingByCreatedAt} needs. */
-type CreatedAtEntity = Entity & Readonly<{ createdAt: CreatedAtValue }>;
-
-/** The cursor for paging newest first: when a row was written, and its id to break ties. */
-export type CreatedAtCursor<TEntity extends CreatedAtEntity> = Readonly<{
-  createdAt: TEntity["createdAt"];
-  id: EntityId<TEntity>;
-}>;
+/** One key of a continued page: the column, its direction and the cursor value compared. */
+type SqlSortKey = SqlSort & Readonly<{ value: unknown }>;
 
 /**
  * The clause a keyset page narrows by: the first key past its value, or a tie on it and the
  * next key past its value, down to the last key. Comparing the keys in order keeps pages
  * from overlapping when the leading key repeats.
  */
-function keysetAfter<TCursor>(
-  keys: readonly DrizzleCursorKey<TCursor>[],
-  cursor: TCursor,
-): SQL | undefined {
+function keysetAfter(keys: readonly SqlSortKey[]): SQL | undefined {
   const [key, ...rest] = keys;
   if (!key) return undefined;
 
-  const value = key.of(cursor);
-  const past = key.direction === "desc" ? lt(key.column, value) : gt(key.column, value);
-  const tail = keysetAfter(rest, cursor);
+  const past = key.direction === "desc" ? lt(key.column, key.value) : gt(key.column, key.value);
+  const tail = keysetAfter(rest);
   if (!tail) return past;
 
-  const tie = and(eq(key.column, value), tail);
+  const tie = and(eq(key.column, key.value), tail);
   if (!tie) return past;
 
   return or(past, tie) ?? past;
 }
 
-/** The columns an order is built from, narrowest key first. */
-function orderOf<TCursor>(keys: readonly DrizzleCursorKey<TCursor>[]): (SQL | Column)[] {
+/** The columns an order is built from, most significant key first. */
+function orderOf(keys: readonly SqlSort[]): (SQL | Column)[] {
   return keys.map(({ column, direction }) => (direction === "desc" ? desc(column) : asc(column)));
 }
 
-/** The `id` column of a table, the key a repository pages by when it declares none. */
-function idColumnOf(table: Table): Column {
-  const column = (getTableColumns(table) as Record<string, Column>).id;
-
-  if (!column) throw new TypeError('table has no "id" column to page by');
-
-  return column;
-}
+/** Options a drizzle repository is built with. */
+export type DrizzleRepositoryOptions<TEntity extends Entity> = Readonly<{
+  /**
+   * The order a page walks in when a request does not name one; `id` ascending when
+   * omitted. The `id` is appended as the tie-breaker with the direction of the last key,
+   * so a default that repeats values still walks every row once.
+   */
+  orderBy?: OrderBy<TEntity>;
+}>;
 
 /**
- * Paging by the row id, ascending.
- *
- * What a repository pages by when its entity is its own row, and a repository that pages by
- * something else passes its own {@link DrizzlePaging}.
- *
- * @note This is recommended on monotonically increasing ID columns. Non-monotonic ID columns may
- * lead to unexpected paging behavior, which is why for those kind of tables,
- * {@link pagingByCreatedAt} is recommended.
+ * Resolves the columns of a page order, refusing a key the table has no column for, and
+ * pairs each with the cursor value it is compared against; `after` is `undefined` on the
+ * first page.
  */
-export const pagingById = <TEntity extends Entity>(
+function sortsOf(
   table: Table,
-): DrizzlePaging<TEntity, EntityId<TEntity>> => ({
-  keys: [{ column: idColumnOf(table), of: (cursor) => cursor }],
-  read: (entity) => entity.id,
-});
+  order: readonly Readonly<{ key: PropertyKey; direction: SortDirection }>[],
+  after: readonly unknown[] | undefined,
+): SqlSortKey[] {
+  const columns = getTableColumns(table) as Record<string, Column>;
 
-/**
- * Paging newest first, the id breaking ties.
- *
- * What a table whose timestamps repeat needs: the timestamp orders the pages and the id
- * makes that order total, so two rows written in the same second cannot hide each other.
- *
- * @note This is recommended on non-monotonic increasing ID columns. Use the more simpler
- * {@link pagingById} instead for monotonically increasing ID columns.
- */
-export const pagingByCreatedAt = <TEntity extends CreatedAtEntity>(table: {
-  readonly createdAt: Column;
-  readonly id: Column;
-}): DrizzlePaging<TEntity, CreatedAtCursor<TEntity>> => ({
-  keys: [
-    { column: table.createdAt, direction: "desc", of: (cursor) => cursor.createdAt },
-    { column: table.id, direction: "desc", of: (cursor) => cursor.id },
-  ],
-  read: (entity) => ({ createdAt: entity.createdAt, id: entity.id }),
-});
+  return order.map(({ key, direction }, index) => {
+    const column = columns[String(key)];
+    if (!column) throw new TypeError(`orderBy property "${String(key)}" has no column mapping`);
+
+    return { column, direction, value: after?.[index] };
+  });
+}
 
 /**
  * Base for a drizzle-backed repository.
  *
  * Reads and writes are implemented once: filters become `where` clauses, rows
  * become entities, and `findById`/`findByIds`/`findOne` come from the core
- * abstraction. An adapter supplies the two mappers, the id filter and, when the id
- * is not what orders its pages, how its pages are ordered.
+ * abstraction. An adapter supplies the two mappers, the id filter and, when a
+ * request names no order, the repository's default order.
  *
  * The table is the first parameter and the entity defaults to its row type, so an
  * identity repository only has to name the table while a mapper-driven one names
@@ -248,37 +197,28 @@ export abstract class AbstractDrizzleRepository<
     TEntity,
     DrizzleFilterValue
   >,
-  TCursor = EntityId<TEntity>,
   TInsert extends Row = EntityInsert<TEntity>,
-> extends AbstractRepository<TEntity, DrizzleContext, TFilter, TCursor> {
+> extends AbstractRepository<TEntity, DrizzleContext, TFilter> {
   /** The table this repository reads and writes. */
   readonly table: TTable;
 
   /**
-   * The keys its pages are ordered by, narrowest first.
-   *
-   * Only the keys are kept here: the reader belongs to the paging definition the base holds.
-   */
-  private readonly keys: readonly DrizzleCursorKey<TCursor>[];
-
-  /**
    * @param db The executor the repository starts on.
    * @param table The table it reads and writes.
-   * @param paging How pages are ordered and where they resume; {@link pagingById} for the
-   *   common case.
+   * @param options.orderBy The order a page walks in when a request does not name one;
+   *   `id` ascending when omitted.
    */
-  constructor(db: DrizzleDatabase, table: TTable, paging: DrizzlePaging<TEntity, TCursor>) {
-    super(
-      { [TRANSACTION_EXECUTOR]: db, db, isInTransaction: false },
-      (context, work) =>
+  constructor(db: DrizzleDatabase, table: TTable, options: DrizzleRepositoryOptions<TEntity> = {}) {
+    super({
+      context: { [TRANSACTION_EXECUTOR]: db, db, isInTransaction: false },
+      createTransaction: (context, work) =>
         context.db.transaction((tx) =>
           work({ [TRANSACTION_EXECUTOR]: tx, db: tx, isInTransaction: true }),
         ),
-      paging,
-    );
+      orderBy: options.orderBy,
+    });
 
     this.table = table;
-    this.keys = paging.keys;
   }
 
   /** The executor this repository is bound to. */
@@ -309,25 +249,26 @@ export abstract class AbstractDrizzleRepository<
   }
 
   /**
-   * One page of rows, in the order the paging spec declares.
+   * One page of rows, in the order the request resolved to.
    *
-   * @see {@link AbstractRepository.list}
+   * @see {@link AbstractRepository.paginate}
    */
   protected override async fetchPage(
-    filter: Readonly<TFilter> | undefined,
-    cursor: TCursor | undefined,
-    limit: number,
+    request: Readonly<FetchPageRequest<TEntity, TFilter>>,
   ): Promise<TEntity[]> {
+    const { where, order, after, limit } = request;
+    const sorts = sortsOf(this.table, order, after);
+
     const scoped = and(
-      filter && this.where(filter),
-      cursor === undefined ? undefined : keysetAfter(this.keys, cursor),
+      where && this.where(where),
+      after === undefined ? undefined : keysetAfter(sorts),
     );
 
     // Called on the database itself, not through a variable: the builder needs its receiver.
     const rows = await (this.db.select as unknown as () => { from(table: Table): PageQuery })()
       .from(this.source())
       .where(scoped)
-      .orderBy(...orderOf(this.keys))
+      .orderBy(...orderOf(sorts))
       .limit(limit);
 
     return this.toDtos(rows);

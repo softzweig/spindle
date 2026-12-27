@@ -1,4 +1,11 @@
-import type { EntityFilter, EntityId, EntityInsert } from "@softzweig/spindle-core/repository";
+import {
+  decodeCursor,
+  type EntityFilter,
+  type EntityId,
+  type EntityInsert,
+  encodeCursor,
+  type OrderBy,
+} from "@softzweig/spindle-core/repository";
 import type { SQL } from "drizzle-orm";
 import { sql } from "drizzle-orm";
 import { pgTable, text } from "drizzle-orm/pg-core";
@@ -19,13 +26,7 @@ import {
   or,
 } from "../src/filter.js";
 import { PostgresRepository } from "../src/pg-core/repositories.js";
-import {
-  AbstractDrizzleRepository,
-  type CreatedAtCursor,
-  type DrizzleDatabase,
-  pagingByCreatedAt,
-  pagingById,
-} from "../src/repository.js";
+import { AbstractDrizzleRepository, type DrizzleDatabase } from "../src/repository.js";
 import { type AssetFilter, AssetRepository, type AssetRow, assets } from "./support/assets.js";
 
 type Query = { sql: string; params: unknown[] };
@@ -52,18 +53,19 @@ const createRepository = (data: readonly AssetRow[] = [row]) => {
   return { repository: new AssetRepository(db), queries };
 };
 
+/** The order `NewestRepository` defaults to: newest first, the id breaking ties. */
+const newestOrder = [
+  { key: "createdAt", direction: "desc" },
+  { key: "id", direction: "desc" },
+] as const;
+
 /**
  * Newest first, the id breaking ties: the shape a repository takes when timestamps repeat
  * and the id alone does not order what pages walk.
  */
-class NewestRepository extends AbstractDrizzleRepository<
-  typeof assets,
-  Asset,
-  AssetFilter,
-  CreatedAtCursor<Asset>
-> {
+class NewestRepository extends AbstractDrizzleRepository<typeof assets, Asset, AssetFilter> {
   constructor(db: DrizzleDatabase) {
-    super(db, assets, pagingByCreatedAt(assets));
+    super(db, assets, { orderBy: { createdAt: "desc" } });
   }
 
   protected toDto(row: AssetRow): Asset {
@@ -88,15 +90,14 @@ const events = pgTable("events", {
 type Event = { readonly id: string; readonly createdAt: string };
 type EventRow = typeof events.$inferSelect;
 
-/** Newest first over a text timestamp: the same helper, the ordering left to the column. */
+/** Newest first over a text timestamp: the same default order, the ordering left to the column. */
 class EventRepository extends AbstractDrizzleRepository<
   typeof events,
   Event,
-  EntityFilter<Event, SQL>,
-  CreatedAtCursor<Event>
+  EntityFilter<Event, SQL>
 > {
   constructor(db: DrizzleDatabase) {
-    super(db, events, pagingByCreatedAt(events));
+    super(db, events, { orderBy: { createdAt: "desc" } });
   }
 
   protected toDto(row: EventRow): Event {
@@ -300,52 +301,117 @@ describe("AbstractDrizzleRepository", () => {
     const asRows = (data: readonly AssetRow[]) =>
       data.map(({ id, key, size, note, createdAt }) => [id, key, size, note, createdAt]);
 
+    /** The token a page of the default id order hands back, carrying `id` as its position. */
+    const idCursor = (id: string) => encodeCursor([{ key: "id", direction: "asc" }], [id]);
+
     it("orders by id and asks for one row more than the page", async () => {
       const { repository, queries } = createRepository();
 
-      await repository.list({ limit: 2 });
+      await repository.paginate({ limit: 2 });
 
-      expect(queries[0]?.sql).toContain('order by "assets"."id"');
+      expect(queries[0]?.sql).toContain('order by "assets"."id" asc');
       expect(queries[0]?.sql).not.toContain('"assets"."id" >');
       expect(queries[0]?.sql).toContain("limit $1");
+      expect(queries[0]?.params).toEqual([3]);
+    });
+
+    it("orders by a requested field and appends the id tie-breaker", async () => {
+      const { repository, queries } = createRepository();
+
+      await repository.paginate({ limit: 2, orderBy: { size: "desc" } });
+
+      expect(queries[0]?.sql).toContain('order by "assets"."size" desc, "assets"."id" desc');
       expect(queries[0]?.params).toEqual([3]);
     });
 
     it("continues strictly after the cursor", async () => {
       const { repository, queries } = createRepository([row, row]);
 
-      const page = await repository.list({ limit: 1, cursor: "a_1" });
+      const page = await repository.paginate({ limit: 1, cursor: idCursor("a_1") });
 
       expect(queries[0]?.sql).toContain('"assets"."id" > $1');
       expect(queries[0]?.params).toEqual(["a_1", 2]);
-      expect(page.nextCursor).toBe(row.id);
+      expect(page.nextCursor).toBeTypeOf("string");
+      expect(decodeCursor(page.nextCursor ?? "").values).toEqual([row.id]);
     });
 
-    it("scopes the cursor by the filter too", async () => {
+    it("continues a requested order after its cursor values", async () => {
+      const { repository, queries } = createRepository([row, row]);
+      const cursor = encodeCursor(
+        [
+          { key: "size", direction: "desc" },
+          { key: "id", direction: "desc" },
+        ],
+        [42, "a_1"],
+      );
+
+      await repository.paginate({ limit: 1, orderBy: { size: "desc" }, cursor });
+
+      expect(queries[0]?.sql).toContain('"assets"."size" < $1');
+      expect(queries[0]?.sql).toContain('"assets"."id" < $3');
+      expect(queries[0]?.params).toEqual([42, 42, "a_1", 2]);
+    });
+
+    it("nests the keyset clause for a composite order", async () => {
+      const { repository, queries } = createRepository([row, row]);
+      const cursor = encodeCursor(
+        [
+          { key: "size", direction: "asc" },
+          { key: "key", direction: "desc" },
+          { key: "id", direction: "desc" },
+        ],
+        [42, "assets/a.png", "a_1"],
+      );
+
+      await repository.paginate({ limit: 1, orderBy: { size: "asc", key: "desc" }, cursor });
+
+      expect(queries[0]?.sql).toContain(
+        'order by "assets"."size" asc, "assets"."key" desc, "assets"."id" desc',
+      );
+      expect(queries[0]?.sql).toContain('"assets"."size" > $1');
+      expect(queries[0]?.sql).toContain('"assets"."size" = $2');
+      expect(queries[0]?.sql).toContain('"assets"."key" < $3');
+      expect(queries[0]?.sql).toContain('"assets"."key" = $4');
+      expect(queries[0]?.sql).toContain('"assets"."id" < $5');
+      expect(queries[0]?.sql).toContain("limit $6");
+      expect(queries[0]?.params).toEqual([42, 42, "assets/a.png", "assets/a.png", "a_1", 2]);
+    });
+
+    it("scopes the cursor by the where clause too", async () => {
       const { repository, queries } = createRepository([row, row]);
 
-      await repository.list({ limit: 1, cursor: "a_1", filter: { size: 42 } });
+      await repository.paginate({ limit: 1, cursor: idCursor("a_1"), where: { size: 42 } });
 
       expect(queries[0]?.sql).toContain('"assets"."size" = $1');
       expect(queries[0]?.sql).toContain('"assets"."id" > $2');
       expect(queries[0]?.params).toEqual([42, "a_1", 2]);
     });
 
+    it("rejects an orderBy key without a column mapping", async () => {
+      const { repository, queries } = createRepository();
+
+      await expect(
+        repository.paginate({ limit: 2, orderBy: { nope: "asc" } as unknown as OrderBy<Asset> }),
+      ).rejects.toThrow('orderBy property "nope" has no column mapping');
+      expect(queries).toEqual([]);
+    });
+
     it("returns no cursor when the page is the last one", async () => {
       const { repository } = createRepository([row]);
 
-      await expect(repository.list({ limit: 5 })).resolves.toEqual({
+      await expect(repository.paginate({ limit: 5 })).resolves.toEqual({
         items: [row],
         nextCursor: null,
       });
     });
 
-    it("pages newest first with a timestamp and id cursor", async () => {
+    it("pages newest first with a timestamp and id order", async () => {
       const second: AssetRow = { ...row, id: "a_2", createdAt: new Date("2026-01-01T00:00:01Z") };
       const queries: Query[] = [];
       const repository = new NewestRepository(createProxy(queries, () => asRows([row, second])));
+      const cursor = encodeCursor(newestOrder, [createdAt, "a_2"]);
 
-      const page = await repository.list({ limit: 1, cursor: { createdAt, id: "a_2" } });
+      const page = await repository.paginate({ limit: 1, cursor });
 
       expect(queries[0]?.sql).toContain('order by "assets"."created_at" desc, "assets"."id" desc');
       expect(queries[0]?.sql).toContain('"assets"."created_at" < $1');
@@ -357,7 +423,10 @@ describe("AbstractDrizzleRepository", () => {
         2,
       ]);
       expect(page.items).toEqual([row]);
-      expect(page.nextCursor).toEqual({ createdAt, id: "a_1" });
+      expect(decodeCursor(page.nextCursor ?? "")).toEqual({
+        order: newestOrder,
+        values: [row.createdAt, row.id],
+      });
     });
 
     it("pages newest first when createdAt is stored as text", async () => {
@@ -368,11 +437,9 @@ describe("AbstractDrizzleRepository", () => {
           ["e_0", "2025-12-31T00:00:00.000Z"],
         ]),
       );
+      const cursor = encodeCursor(newestOrder, ["2026-01-02T00:00:00.000Z", "e_2"]);
 
-      const page = await repository.list({
-        limit: 1,
-        cursor: { createdAt: "2026-01-02T00:00:00.000Z", id: "e_2" },
-      });
+      const page = await repository.paginate({ limit: 1, cursor });
 
       expect(queries[0]?.sql).toContain('order by "events"."created_at" desc, "events"."id" desc');
       expect(queries[0]?.params).toEqual([
@@ -381,21 +448,20 @@ describe("AbstractDrizzleRepository", () => {
         "e_2",
         2,
       ]);
-      expect(page.nextCursor).toEqual({ createdAt: "2026-01-01T00:00:00.000Z", id: "e_1" });
+      expect(page.nextCursor).toBeTypeOf("string");
     });
 
-    it("rejects a default cursor on a table without an id column", () => {
+    it("rejects paging a table that has no id column to break ties by", async () => {
       const keys = pgTable("keys", { key: text("key").notNull() });
       type KeyRow = typeof keys.$inferSelect;
 
       class KeyRepository extends AbstractDrizzleRepository<
         typeof keys,
         Asset,
-        EntityFilter<Asset, SQL>,
-        string
+        EntityFilter<Asset, SQL>
       > {
         constructor(db: DrizzleDatabase) {
-          super(db, keys, pagingById(keys));
+          super(db, keys);
         }
 
         protected toDto(selected: KeyRow): Asset {
@@ -411,8 +477,10 @@ describe("AbstractDrizzleRepository", () => {
         }
       }
 
-      expect(() => new KeyRepository(createProxy([], () => []))).toThrow(
-        'table has no "id" column',
+      const repository = new KeyRepository(createProxy([], () => []));
+
+      await expect(repository.paginate({ limit: 1 })).rejects.toThrow(
+        'orderBy property "id" has no column mapping',
       );
     });
   });
