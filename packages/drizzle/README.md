@@ -120,9 +120,11 @@ and the `id` is appended as the tie-breaker with the direction of the last key u
 order names it. The `order by` and the keyset `where` are derived from the resolved order,
 so a page resumes after its last row instead of skipping or repeating rows that share a
 leading key. The cursor is an opaque token carrying the resolved order and the last row's
-sort values; a token replayed with a different order is rejected. `nextCursor` is `null` on
-the last page. The repository asks the database for one row more than the page holds, which
-is what tells a full page from the last one without a count.
+sort values; a token replayed with a different order is rejected. An `orderBy` key without a
+column, a malformed token and a token replayed with another order throw
+`SpindlePaginationError`, a `TypeError` a transport can remap to a client error. `nextCursor`
+is `null` on the last page. The repository asks the database for one row more than the page
+holds, which is what tells a full page from the last one without a count.
 
 This package runs the same repository contract as `@softzweig/spindle-memory`
 (`packages/core/test/contract`) against PGlite and libSQL, so the adapters stay

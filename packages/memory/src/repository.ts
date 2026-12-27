@@ -11,6 +11,7 @@ import {
   type RepositoryContext,
   RepositoryError,
   type ResolvedOrder,
+  SpindlePaginationError,
 } from "@softzweig/spindle-core/repository";
 import { TRANSACTION_EXECUTOR } from "@softzweig/spindle-core/transactional";
 import deepEqual from "fast-deep-equal";
@@ -175,7 +176,7 @@ export class MemoryRepository<
 
     for (const { key } of order) {
       if (matched.some((entity) => !Object.hasOwn(entity, key))) {
-        throw new TypeError(`orderBy property "${String(key)}" has no matching field`);
+        throw new SpindlePaginationError(`orderBy property "${String(key)}" has no matching field`);
       }
     }
 
@@ -266,5 +267,5 @@ function compareValues(left: unknown, right: unknown): number {
     return compareValues(left.getTime(), right.getTime());
   }
 
-  throw new TypeError("orderBy values must be strings, numbers, booleans or dates");
+  throw new SpindlePaginationError("orderBy values must be strings, numbers, booleans or dates");
 }

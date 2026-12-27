@@ -9,6 +9,7 @@ import {
   type OrderBy,
   type RepositoryContext,
   type SortDirection,
+  SpindlePaginationError,
 } from "@softzweig/spindle-core/repository";
 import { TRANSACTION_EXECUTOR } from "@softzweig/spindle-core/transactional";
 import {
@@ -170,7 +171,9 @@ function sortsOf(
 
   return order.map(({ key, direction }, index) => {
     const column = columns[String(key)];
-    if (!column) throw new TypeError(`orderBy property "${String(key)}" has no column mapping`);
+    if (!column) {
+      throw new SpindlePaginationError(`orderBy property "${String(key)}" has no column mapping`);
+    }
 
     return { column, direction, value: after?.[index] };
   });

@@ -83,6 +83,19 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
 
     const ids = (rows: readonly { id: string }[]) => rows.map(({ id }) => id).sort();
 
+    /**
+     * Asserts a page request was refused with a `SpindlePaginationError`.
+     *
+     * Matched by shape rather than by class: this file is imported into adapters that run
+     * against the built package, so asserting the class object would compare two copies.
+     */
+    const expectPaginationError = async (request: Promise<unknown>): Promise<void> => {
+      const error = await request.catch((thrown: unknown) => thrown);
+
+      expect(error).toBeInstanceOf(TypeError);
+      expect(error).toMatchObject({ name: "SpindlePaginationError" });
+    };
+
     describe("reads", () => {
       it("finds a row by id", async () => {
         const asset = await givenAsset();
@@ -335,26 +348,24 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
         const first = await db.assets.paginate({ limit: 1, orderBy: { size: "asc" } });
         const cursor = first.nextCursor ?? undefined;
 
-        await expect(
+        await expectPaginationError(
           db.assets.paginate({ limit: 1, cursor, orderBy: { key: "asc" } }),
-        ).rejects.toThrow(TypeError);
-        await expect(
+        );
+        await expectPaginationError(
           db.assets.paginate({ limit: 1, cursor, orderBy: { size: "desc" } }),
-        ).rejects.toThrow(TypeError);
+        );
       });
 
       it("rejects a cursor that is not a page token", async () => {
-        await expect(db.assets.paginate({ limit: 1, cursor: "not-a-page-token" })).rejects.toThrow(
-          TypeError,
-        );
+        await expectPaginationError(db.assets.paginate({ limit: 1, cursor: "not-a-page-token" }));
       });
 
       it("rejects an orderBy key the entities do not have", async () => {
         await givenAsset();
 
-        await expect(
+        await expectPaginationError(
           db.assets.paginate({ limit: 1, orderBy: { nope: "asc" } as unknown as OrderBy<Asset> }),
-        ).rejects.toThrow(TypeError);
+        );
       });
     });
 
@@ -448,9 +459,9 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
 
         const first = await db.assets.paginate({ limit: 1 });
 
-        await expect(
+        await expectPaginationError(
           db.assetsNewest.paginate({ limit: 1, cursor: first.nextCursor ?? undefined }),
-        ).rejects.toThrow(TypeError);
+        );
       });
 
       it("keeps walking when rows change behind the cursor", async () => {

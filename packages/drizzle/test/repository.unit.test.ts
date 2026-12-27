@@ -5,6 +5,7 @@ import {
   type EntityInsert,
   encodeCursor,
   type OrderBy,
+  SpindlePaginationError,
 } from "@softzweig/spindle-core/repository";
 import type { SQL } from "drizzle-orm";
 import { sql } from "drizzle-orm";
@@ -390,9 +391,12 @@ describe("AbstractDrizzleRepository", () => {
     it("rejects an orderBy key without a column mapping", async () => {
       const { repository, queries } = createRepository();
 
-      await expect(
-        repository.paginate({ limit: 2, orderBy: { nope: "asc" } as unknown as OrderBy<Asset> }),
-      ).rejects.toThrow('orderBy property "nope" has no column mapping');
+      const error = await repository
+        .paginate({ limit: 2, orderBy: { nope: "asc" } as unknown as OrderBy<Asset> })
+        .catch((thrown: unknown) => thrown);
+
+      expect(error).toBeInstanceOf(SpindlePaginationError);
+      expect(error).toMatchObject({ message: 'orderBy property "nope" has no column mapping' });
       expect(queries).toEqual([]);
     });
 
@@ -479,9 +483,7 @@ describe("AbstractDrizzleRepository", () => {
 
       const repository = new KeyRepository(createProxy([], () => []));
 
-      await expect(repository.paginate({ limit: 1 })).rejects.toThrow(
-        'orderBy property "id" has no column mapping',
-      );
+      await expect(repository.paginate({ limit: 1 })).rejects.toThrow(SpindlePaginationError);
     });
   });
 

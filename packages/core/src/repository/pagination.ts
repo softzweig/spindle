@@ -87,6 +87,21 @@ export type DecodedCursor = Readonly<{
   values: readonly unknown[];
 }>;
 
+/**
+ * A page request the pagination layer refuses: a malformed cursor, a cursor read in
+ * another order, an `orderBy` a backend cannot walk, or a sort value a cursor cannot carry.
+ *
+ * It extends `TypeError` because the caller handed a repository values it cannot page with,
+ * and the named class lets a transport remap exactly these failures to a client error
+ * without catching every `TypeError`.
+ */
+export class SpindlePaginationError extends TypeError {
+  constructor(message: string) {
+    super(message);
+    this.name = "SpindlePaginationError";
+  }
+}
+
 const ID_KEY = "id";
 
 /** The order pairs a cursor token carries: `[key, direction]`. */
@@ -193,7 +208,7 @@ function sortKeys<TEntity extends Entity>(order: OrderBy<TEntity> | undefined): 
     .filter(([, direction]) => direction !== undefined)
     .map(([key, direction]) => {
       if (direction !== "asc" && direction !== "desc") {
-        throw new TypeError(
+        throw new SpindlePaginationError(
           `orderBy direction for "${key}" must be "asc" or "desc", got ${String(direction)}`,
         );
       }
@@ -205,25 +220,27 @@ function sortKeys<TEntity extends Entity>(order: OrderBy<TEntity> | undefined): 
 /** A cursor value as JSON can carry it: scalars as they are, dates as a tag. */
 function encodeCursorValue(value: unknown): unknown {
   if (value instanceof Date) {
-    if (Number.isNaN(value.getTime())) throw new TypeError("cannot page on an invalid date");
+    if (Number.isNaN(value.getTime())) {
+      throw new SpindlePaginationError("cannot page on an invalid date");
+    }
 
     return { $date: value.getTime() };
   }
 
   if (typeof value === "number" && !Number.isFinite(value)) {
-    throw new TypeError(`cannot page on the number ${value}`);
+    throw new SpindlePaginationError(`cannot page on the number ${value}`);
   }
 
   const scalar = CursorScalarSchema.safeParse(value);
 
   if (scalar.success) return scalar.data;
 
-  throw new TypeError(`cannot page on a value of type ${typeof value}`);
+  throw new SpindlePaginationError(`cannot page on a value of type ${typeof value}`);
 }
 
 /** The error a token or payload that is not a cursor reports. */
-function cursorError(): TypeError {
-  return new TypeError("cursor is not a valid page token");
+function cursorError(): SpindlePaginationError {
+  return new SpindlePaginationError("cursor is not a valid page token");
 }
 
 /** Parses the base64url JSON payload a token carries. */

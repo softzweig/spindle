@@ -8,6 +8,7 @@ import {
   type PageRequest,
   type ResolvedOrder,
   resolveOrder,
+  SpindlePaginationError,
   toPage,
 } from "./pagination.js";
 import { RepositoryError } from "./repository.error.js";
@@ -168,7 +169,7 @@ function cursorValues<TEntity extends Entity>(
       return order[index]?.direction === direction && String(order[index].key) === key;
     });
 
-  if (!sameOrder) throw new TypeError("cursor does not match the requested orderBy");
+  if (!sameOrder) throw new SpindlePaginationError("cursor does not match the requested orderBy");
 
   return decoded.values;
 }

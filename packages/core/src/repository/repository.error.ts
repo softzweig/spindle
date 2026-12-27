@@ -4,7 +4,9 @@ import { SpindleError, SpindleErrorCode, type SpindleFailureDetails } from "../r
  * A repository failure a caller is expected to branch on.
  *
  * A programmer mistake stays a JavaScript error: a `RangeError` for a page limit that is
- * not a positive integer, a `TypeError` for a filter or cursor the backend cannot express.
+ * not a positive integer, a `TypeError` for a filter the backend cannot express, and a
+ * `SpindlePaginationError` (a `TypeError`) for a cursor or order a page cannot use, so a
+ * transport can remap the page failures without catching every `TypeError`.
  * An operation that is well formed but cannot succeed throws this instead, so a caller
  * matches on `code` rather than on a message.
  *
