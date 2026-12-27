@@ -1,4 +1,10 @@
 import { describe, expect, it } from "vitest";
+import {
+  decodeCursor,
+  encodeCursor,
+  type FetchPageRequest,
+  type OrderBy,
+} from "../../src/repository/pagination.js";
 import { AbstractRepository } from "../../src/repository/repository.abstract.js";
 import { RepositoryError } from "../../src/repository/repository.error.js";
 import type {
@@ -28,11 +34,7 @@ class RecordingRepository extends AbstractRepository<User, RepositoryContext, Us
 
   readonly idFilterCalls: UserId[][] = [];
   readonly findManyCalls: Array<Readonly<UserFilter & { limit?: number }>> = [];
-  readonly fetchPageCalls: Array<{
-    filter: Readonly<UserFilter> | undefined;
-    cursor: UserId | undefined;
-    limit: number;
-  }> = [];
+  readonly fetchPageCalls: Array<Readonly<FetchPageRequest<User, UserFilter>>> = [];
   readonly patchWhereCalls: Array<{ filter: Readonly<UserFilter>; patch: UserPatch }> = [];
   readonly deleteWhereCalls: Array<Readonly<UserFilter>> = [];
 
@@ -42,11 +44,9 @@ class RecordingRepository extends AbstractRepository<User, RepositoryContext, Us
   }
 
   protected async fetchPage(
-    filter: Readonly<UserFilter> | undefined,
-    cursor: UserId | undefined,
-    limit: number,
+    request: Readonly<FetchPageRequest<User, UserFilter>>,
   ): Promise<User[]> {
-    this.fetchPageCalls.push({ filter, cursor, limit });
+    this.fetchPageCalls.push(request);
     return this.fetchPageResult;
   }
 
@@ -74,9 +74,11 @@ function neverCalled<T>(): Promise<T> {
   return Promise.reject(new Error("Transaction runner must not be called"));
 }
 
-function createRepository() {
-  return new RecordingRepository({ isInTransaction: false }, neverCalled, {
-    read: (user) => user.id,
+function createRepository(orderBy?: OrderBy<User>) {
+  return new RecordingRepository({
+    context: { isInTransaction: false },
+    createTransaction: neverCalled,
+    orderBy,
   });
 }
 
@@ -190,55 +192,150 @@ describe("AbstractRepository mutations", () => {
   });
 });
 
-describe("AbstractRepository list", () => {
-  it("asks for one row more than the page holds", async () => {
+describe("AbstractRepository paginate", () => {
+  it("asks for one row more than the page holds, in the default id order", async () => {
     const repository = createRepository();
 
-    await repository.list({ limit: 2 });
+    await repository.paginate({ limit: 2 });
 
-    expect(repository.fetchPageCalls).toEqual([{ filter: undefined, cursor: undefined, limit: 3 }]);
+    expect(repository.fetchPageCalls).toEqual([
+      {
+        where: undefined,
+        order: [{ key: "id", direction: "asc" }],
+        after: undefined,
+        limit: 3,
+      },
+    ]);
   });
 
-  it("returns the page and the cursor of its last item", async () => {
+  it("returns the page and an opaque cursor for its last item", async () => {
     const repository = createRepository();
     repository.fetchPageResult = [ada, grace, { id: 3, name: "Lin", age: 27 }];
 
-    const page = await repository.list({ limit: 2 });
+    const page = await repository.paginate({ limit: 2 });
 
     expect(page.items).toEqual([ada, grace]);
-    expect(page.nextCursor).toBe(grace.id);
+    expect(decodeCursor(page.nextCursor ?? "")).toEqual({
+      order: [{ key: "id", direction: "asc" }],
+      values: [grace.id],
+    });
   });
 
   it("returns no next cursor for the last page", async () => {
     const repository = createRepository();
     repository.fetchPageResult = [ada];
 
-    const page = await repository.list({ limit: 2 });
+    const page = await repository.paginate({ limit: 2 });
 
     expect(page.items).toEqual([ada]);
     expect(page.nextCursor).toBeNull();
   });
 
   it("returns no next cursor when the page is empty", async () => {
-    const page = await createRepository().list({ limit: 2 });
+    const page = await createRepository().paginate({ limit: 2 });
 
     expect(page).toEqual({ items: [], nextCursor: null });
   });
 
-  it("forwards the filter and the cursor", async () => {
+  it("forwards the where clause and the decoded cursor values", async () => {
     const repository = createRepository();
-    const filter: UserFilter = { name: "Ada" };
+    const where: UserFilter = { name: "Ada" };
+    const cursor = encodeCursor([{ key: "id", direction: "asc" }], [2]);
 
-    await repository.list({ limit: 5, cursor: 2, filter });
+    await repository.paginate({ limit: 5, cursor, where });
 
-    expect(repository.fetchPageCalls[0]).toEqual({ filter, cursor: 2, limit: 6 });
+    expect(repository.fetchPageCalls[0]).toEqual({
+      where,
+      order: [{ key: "id", direction: "asc" }],
+      after: [2],
+      limit: 6,
+    });
+  });
+
+  it("resolves a requested order and appends the id with its last direction", async () => {
+    const repository = createRepository();
+
+    await repository.paginate({ limit: 2, orderBy: { age: "desc" } });
+
+    expect(repository.fetchPageCalls[0]?.order).toEqual([
+      { key: "age", direction: "desc" },
+      { key: "id", direction: "desc" },
+    ]);
+  });
+
+  it("keeps an explicit id key where it was given", async () => {
+    const repository = createRepository();
+
+    await repository.paginate({ limit: 2, orderBy: { id: "desc", age: "asc" } });
+
+    expect(repository.fetchPageCalls[0]?.order).toEqual([
+      { key: "id", direction: "desc" },
+      { key: "age", direction: "asc" },
+    ]);
+  });
+
+  it("falls back to the repository's default order when the request names none", async () => {
+    const repository = createRepository({ name: "asc" });
+
+    await repository.paginate({ limit: 2 });
+
+    expect(repository.fetchPageCalls[0]?.order).toEqual([
+      { key: "name", direction: "asc" },
+      { key: "id", direction: "asc" },
+    ]);
+  });
+
+  it("rejects a cursor read in another order", async () => {
+    const repository = createRepository();
+    repository.fetchPageResult = [ada, grace];
+
+    const first = await repository.paginate({ limit: 1 });
+
+    await expect(
+      repository.paginate({
+        limit: 1,
+        cursor: first.nextCursor ?? undefined,
+        orderBy: { age: "asc" },
+      }),
+    ).rejects.toThrow("cursor does not match the requested orderBy");
+  });
+
+  it("rejects a cursor read in the opposite direction", async () => {
+    const repository = createRepository();
+    repository.fetchPageResult = [ada, grace];
+
+    const first = await repository.paginate({ limit: 1, orderBy: { age: "asc" } });
+
+    await expect(
+      repository.paginate({
+        limit: 1,
+        cursor: first.nextCursor ?? undefined,
+        orderBy: { age: "desc" },
+      }),
+    ).rejects.toThrow("cursor does not match the requested orderBy");
+    expect(repository.fetchPageCalls).toHaveLength(1);
+  });
+
+  it("rejects a cursor that is not a page token", async () => {
+    const repository = createRepository();
+
+    await expect(repository.paginate({ limit: 2, cursor: "nope" })).rejects.toThrow(TypeError);
+  });
+
+  it("rejects an orderBy direction that is not asc or desc", async () => {
+    const repository = createRepository();
+
+    await expect(
+      repository.paginate({ limit: 2, orderBy: { age: "up" } as unknown as OrderBy<User> }),
+    ).rejects.toThrow('orderBy direction for "age" must be "asc" or "desc"');
   });
 
   it("rejects a page size that is not a positive integer", async () => {
     const repository = createRepository();
 
-    await expect(repository.list({ limit: 0 })).rejects.toThrow("page limit must be");
-    await expect(repository.list({ limit: 2.5 })).rejects.toThrow(RangeError);
+    await expect(repository.paginate({ limit: 0 })).rejects.toThrow("page limit must be");
+    await expect(repository.paginate({ limit: -1 })).rejects.toThrow(RangeError);
+    await expect(repository.paginate({ limit: 2.5 })).rejects.toThrow(RangeError);
     expect(repository.fetchPageCalls).toEqual([]);
   });
 });

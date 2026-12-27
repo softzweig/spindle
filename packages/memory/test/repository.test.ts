@@ -1,16 +1,16 @@
-import type { EntityFilter } from "@softzweig/spindle-core/repository";
+import type { EntityFilter, OrderBy } from "@softzweig/spindle-core/repository";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   type Asset,
   type AssetFilter,
   newAsset,
 } from "../../core/test/contract/repository.contract.js";
-import { type CreatedAtCursor, MemoryRepository } from "../src/repository.js";
+import { MemoryRepository } from "../src/repository.js";
 import { MemoryStore } from "../src/store.js";
 
 /**
  * What only the in-memory repository does: rows kept per store, snapshots per transaction,
- * and cursors of the caller's own making. Everything it shares with the SQL adapters is
+ * and ordering across the fields of a row. Everything it shares with the SQL adapters is
  * covered by `repository.contract.test.ts`.
  */
 describe("MemoryRepository", () => {
@@ -139,43 +139,85 @@ describe("MemoryRepository", () => {
     });
   });
 
-  describe("list", () => {
-    it("pages by a cursor of the caller's making", async () => {
-      // Largest first, with the size itself as the cursor: the sizes are distinct, so it
-      // orders the rows on its own.
-      const sized = new MemoryRepository<Asset, AssetFilter, number>(
-        {
-          read: (asset) => asset.size,
-          compare: (left, right) => right - left,
-        },
-        new MemoryStore(),
-      );
-      const small = await sized.insert(newAsset({ key: "small.png", size: 10 }));
-      const large = await sized.insert(newAsset({ key: "large.png", size: 30 }));
-      const medium = await sized.insert(newAsset({ key: "medium.png", size: 20 }));
+  describe("paginate", () => {
+    it("walks the largest first when a request orders by size", async () => {
+      const small = await givenAsset({ key: "small.png", size: 10 });
+      const large = await givenAsset({ key: "large.png", size: 30 });
+      const medium = await givenAsset({ key: "medium.png", size: 20 });
 
-      const first = await sized.list({ limit: 1 });
-      const second = await sized.list({ limit: 1, cursor: first.nextCursor ?? undefined });
-      const third = await sized.list({ limit: 1, cursor: second.nextCursor ?? undefined });
+      const first = await assets.paginate({ limit: 1, orderBy: { size: "desc" } });
+      const second = await assets.paginate({
+        limit: 1,
+        orderBy: { size: "desc" },
+        cursor: first.nextCursor ?? undefined,
+      });
+      const third = await assets.paginate({
+        limit: 1,
+        orderBy: { size: "desc" },
+        cursor: second.nextCursor ?? undefined,
+      });
 
       expect(first.items).toEqual([large]);
-      expect(first.nextCursor).toBe(30);
+      expect(first.nextCursor).toBeTypeOf("string");
       expect(second.items).toEqual([medium]);
-      expect(second.nextCursor).toBe(20);
       expect(third.items).toEqual([small]);
       expect(third.nextCursor).toBeNull();
     });
 
-    it("refuses to order composite cursors it cannot compare", async () => {
-      const unordered = new MemoryRepository<Asset, AssetFilter, CreatedAtCursor<Asset>>({
-        read: (asset) => ({ createdAt: asset.createdAt, id: asset.id }),
-      });
-      await unordered.insert(newAsset());
-      await unordered.insert(newAsset());
-
-      await expect(unordered.list({ limit: 2 })).rejects.toThrow(
-        "composite cursors need a comparator",
+    it("walks newest first when built with byCreatedAt", async () => {
+      const newest = MemoryRepository.byCreatedAt<Asset, AssetFilter>();
+      const older = await newest.insert(
+        newAsset({ createdAt: new Date("2026-01-01T00:00:00.000Z") }),
       );
+      const newer = await newest.insert(
+        newAsset({ createdAt: new Date("2026-01-02T00:00:00.000Z") }),
+      );
+
+      const page = await newest.paginate({ limit: 10 });
+
+      expect(page.items).toEqual([newer, older]);
+    });
+
+    it("orders ties in the direction of the last requested key", async () => {
+      const one = await givenAsset({ key: "same.png" });
+      const two = await givenAsset({ key: "same.png" });
+
+      const page = await assets.paginate({ limit: 10, orderBy: { key: "desc" } });
+
+      const expected = [one, two].sort((left, right) => (left.id < right.id ? 1 : -1));
+      expect(page.items).toEqual(expected);
+    });
+
+    it("orders booleans false first", async () => {
+      type Flag = { readonly id: string; readonly active: boolean };
+      const flags = MemoryRepository.byId<Flag>();
+      const off = await flags.insert({ id: "f_1", active: false });
+      const on = await flags.insert({ id: "f_2", active: true });
+
+      const ascending = await flags.paginate({ limit: 10, orderBy: { active: "asc" } });
+      const descending = await flags.paginate({ limit: 10, orderBy: { active: "desc" } });
+
+      expect(ascending.items).toEqual([off, on]);
+      expect(descending.items).toEqual([on, off]);
+    });
+
+    it("rejects ordering by a value it cannot compare", async () => {
+      type Note = { readonly id: string; readonly meta: { readonly author: string } };
+      const notes = MemoryRepository.byId<Note, EntityFilter<Note>>();
+      await notes.insert({ id: "n_1", meta: { author: "Ada" } });
+      await notes.insert({ id: "n_2", meta: { author: "Grace" } });
+
+      await expect(
+        notes.paginate({ limit: 2, orderBy: { meta: "asc" } as unknown as OrderBy<Note> }),
+      ).rejects.toThrow("orderBy values must be strings, numbers, booleans or dates");
+    });
+
+    it("rejects an orderBy key the rows do not have", async () => {
+      await givenAsset();
+
+      await expect(
+        assets.paginate({ limit: 2, orderBy: { nope: "asc" } as unknown as OrderBy<Asset> }),
+      ).rejects.toThrow('orderBy property "nope" has no matching field');
     });
   });
 });

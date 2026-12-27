@@ -38,23 +38,37 @@ Two things to keep in mind:
 
 ## Pagination
 
-Every repository can list one page at a time. The cursor is whatever orders a row in that
-repository, the id by default, and it is opaque to the caller, which only hands it back:
+Every repository can return one page at a time. A request names the page size, what it
+matches and, when it differs from the repository's default order, how it is ordered:
 
 ```ts
-const page = await assets.list({ limit: 20, filter: { size: 20 } });
+const page = await assets.paginate({
+  where: { size: 20 },
+  orderBy: { key: "asc" },
+  limit: 20,
+});
 
 if (page.nextCursor !== null) {
-  const next = await assets.list({ limit: 20, cursor: page.nextCursor });
+  const next = await assets.paginate({
+    where: { size: 20 },
+    orderBy: { key: "asc" },
+    limit: 20,
+    cursor: page.nextCursor,
+  });
 }
 ```
 
-`AbstractRepository` owns the arithmetic: it asks `fetchPage` for one row more than the page
-holds, which is what tells a full page from the last one without a count, and turns the last
-row into a cursor through the `Paging` definition the repository is built with. An adapter
-describes how rows are ordered and how a row becomes a cursor; `@softzweig/spindle-drizzle`
-and `@softzweig/spindle-memory` both ship ready-made definitions, including composite ones
-such as a timestamp paired with an id.
+`nextCursor` is an opaque token that carries the order it was read in and the sort values of
+the last row: handing it back resumes strictly after that row, and handing it back with a
+different `orderBy` is rejected. Keys apply in the order they are given, and the `id` is
+appended as the final tie-breaker with the direction of the last key unless it is listed, so
+a page never skips or repeats rows that share a value. Only non-nullable scalar fields can be
+ordered by.
+
+A repository built without an `orderBy` walks by `id` ascending; adapters declare their
+default order where the repository is constructed. `AbstractRepository` owns the arithmetic:
+it asks `fetchPage` for one row more than the page holds, which is what tells a full page from
+the last one without a count.
 
 ## Errors
 

@@ -3,15 +3,11 @@ import { SpindleErrorCode } from "@softzweig/spindle-core/result";
 import { json, jsonb, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pglite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import {
-  type Asset,
-  describeRepositoryContract,
-} from "../../../core/test/contract/repository.contract.js";
+import { describeRepositoryContract } from "../../../core/test/contract/repository.contract.js";
 import { and, between, eq, gt, ilike, like, lt, or } from "../../src/filter.js";
 import { mergeJson } from "../../src/pg-core/json.js";
 import { PostgresRepository } from "../../src/pg-core/repositories.js";
-import { type CreatedAtCursor, pagingByCreatedAt } from "../../src/repository.js";
-import { type AssetFilter, type AssetSizeFilter, assets, assetsDdl } from "../support/assets.js";
+import { type AssetSizeFilter, assets, assetsDdl } from "../support/assets.js";
 
 /** The shared repository contract, against PGlite. */
 describeRepositoryContract("pg-core", async () => {
@@ -23,11 +19,7 @@ describeRepositoryContract("pg-core", async () => {
   return {
     assets: PostgresRepository.of(db, assets),
     assetsBySize: PostgresRepository.of<typeof assets, AssetSizeFilter>(db, assets),
-    assetsNewest: new PostgresRepository<typeof assets, Asset, AssetFilter, CreatedAtCursor<Asset>>(
-      db,
-      assets,
-      pagingByCreatedAt(assets),
-    ),
+    assetsNewest: PostgresRepository.of(db, assets, { orderBy: { createdAt: "desc" } }),
     reset: async () => {
       await client.exec('delete from "assets"');
     },

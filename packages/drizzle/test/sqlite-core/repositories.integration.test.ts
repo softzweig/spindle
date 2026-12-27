@@ -3,13 +3,9 @@ import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/libsql";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import {
-  type Asset,
-  describeRepositoryContract,
-} from "../../../core/test/contract/repository.contract.js";
-import { type CreatedAtCursor, pagingByCreatedAt } from "../../src/repository.js";
+import { describeRepositoryContract } from "../../../core/test/contract/repository.contract.js";
 import { SqliteRepository } from "../../src/sqlite-core/repositories.js";
-import { type AssetFilter, type AssetSizeFilter, assetsDdl } from "../support/assets.js";
+import { type AssetSizeFilter, assetsDdl } from "../support/assets.js";
 
 const assets = sqliteTable("assets", {
   id: text("id").primaryKey(),
@@ -29,11 +25,7 @@ describeRepositoryContract("sqlite-core", async () => {
   return {
     assets: SqliteRepository.of(db, assets),
     assetsBySize: SqliteRepository.of<typeof assets, AssetSizeFilter>(db, assets),
-    assetsNewest: new SqliteRepository<typeof assets, Asset, AssetFilter, CreatedAtCursor<Asset>>(
-      db,
-      assets,
-      pagingByCreatedAt(assets),
-    ),
+    assetsNewest: SqliteRepository.of(db, assets, { orderBy: { createdAt: "desc" } }),
     reset: async () => {
       await client.execute('delete from "assets"');
     },

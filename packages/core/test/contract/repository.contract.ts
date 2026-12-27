@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { EntityFilter, Repository, RepositoryContext } from "../../src/repository/index.js";
+import type {
+  EntityFilter,
+  OrderBy,
+  Repository,
+  RepositoryContext,
+} from "../../src/repository/index.js";
 import { SpindleErrorCode } from "../../src/result.js";
 
 /**
@@ -21,9 +26,6 @@ export type AssetFilter = EntityFilter<Asset>;
 /** A filter that also requires `size`, the shape a repository can narrow to. */
 export type AssetSizeFilter = EntityFilter<Asset> & { readonly size: number };
 
-/** The timestamp a row was written at, and its id: a cursor that survives repeated stamps. */
-export type AssetCursor = { readonly createdAt: Date; readonly id: string };
-
 export const newAsset = (overrides: Partial<Asset> = {}): Asset => ({
   id: randomUUID(),
   key: `assets/${randomUUID()}`,
@@ -39,8 +41,8 @@ export type RepositoryContract<TContext extends RepositoryContext> = {
   readonly assets: Repository<Asset, TContext, AssetFilter>;
   /** The same set, read through a filter that requires `size`. */
   readonly assetsBySize: Repository<Asset, TContext, AssetSizeFilter>;
-  /** The same set, paged newest first: the timestamp orders and the id breaks ties. */
-  readonly assetsNewest: Repository<Asset, TContext, AssetFilter, AssetCursor>;
+  /** The same set, with `createdAt` descending as its default order and the id breaking ties. */
+  readonly assetsNewest: Repository<Asset, TContext, AssetFilter>;
   /** Empties the set between tests. */
   reset(): Promise<void>;
   close(): Promise<void>;
@@ -211,13 +213,30 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
       const byId = (rows: Asset[]) =>
         [...rows].sort((left, right) => (left.id < right.id ? -1 : 1));
 
-      it("returns the first page and the cursor that continues it", async () => {
+      /** Every row the repository hands out for `order`, page by page; bounded so a stuck cursor fails. */
+      const walk = async (limit: number, orderBy?: OrderBy<Asset>) => {
+        const seen: Asset[] = [];
+        let cursor: string | undefined;
+
+        for (let pages = 0; pages < 10; pages++) {
+          const { items, nextCursor } = await db.assets.paginate({ limit, orderBy, cursor });
+          seen.push(...items);
+
+          if (nextCursor === null) return seen;
+
+          cursor = nextCursor;
+        }
+
+        throw new Error("paging did not advance");
+      };
+
+      it("returns the first page and the opaque cursor that continues it", async () => {
         const rows = byId([await givenAsset(), await givenAsset(), await givenAsset()]);
 
-        const page = await db.assets.list({ limit: 2 });
+        const page = await db.assets.paginate({ limit: 2 });
 
         expect(page.items).toEqual(rows.slice(0, 2));
-        expect(page.nextCursor).toBe(rows[1]?.id);
+        expect(page.nextCursor).toBeTypeOf("string");
       });
 
       it("walks to the end without repeating or skipping a row", async () => {
@@ -228,45 +247,114 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
           await givenAsset(),
         ]);
 
-        const seen: Asset[] = [];
-        let nextCursor: string | null = null;
-
-        do {
-          const page = await db.assets.list({
-            limit: 2,
-            cursor: nextCursor ?? undefined,
-          });
-
-          seen.push(...page.items);
-          nextCursor = page.nextCursor;
-        } while (nextCursor !== null);
-
-        expect(ids(seen)).toEqual(ids(rows));
+        expect(await walk(2)).toEqual(rows);
       });
 
       it("returns no cursor for the last page", async () => {
         await givenAsset();
 
-        await expect(db.assets.list({ limit: 5 })).resolves.toMatchObject({ nextCursor: null });
+        await expect(db.assets.paginate({ limit: 5 })).resolves.toMatchObject({ nextCursor: null });
       });
 
       it("returns an empty page when nothing matches", async () => {
         await givenAsset();
 
-        await expect(db.assets.list({ limit: 5, filter: { size: 999 } })).resolves.toEqual({
+        await expect(db.assets.paginate({ limit: 5, where: { size: 999 } })).resolves.toEqual({
           items: [],
           nextCursor: null,
         });
       });
 
-      it("applies the filter before paging", async () => {
+      it("applies the where clause before paging", async () => {
         const matching = byId([await givenAsset({ size: 10 }), await givenAsset({ size: 10 })]);
         await givenAsset({ size: 20 });
 
-        const page = await db.assets.list({ limit: 1, filter: { size: 10 } });
+        const page = await db.assets.paginate({ limit: 1, where: { size: 10 } });
 
         expect(page.items).toEqual([matching[0]]);
-        expect(page.nextCursor).toBe(matching[0]?.id);
+        expect(page.nextCursor).toBeTypeOf("string");
+      });
+
+      it("orders by a requested field and breaks ties with the id", async () => {
+        const small = await givenAsset({ size: 10 });
+        const alsoSmall = await givenAsset({ size: 10 });
+        const large = await givenAsset({ size: 20 });
+
+        const page = await db.assets.paginate({ limit: 10, orderBy: { size: "asc" } });
+
+        expect(page.items).toEqual([...byId([small, alsoSmall]), large]);
+      });
+
+      it("walks a requested order page by page without repeating or skipping rows", async () => {
+        const rows = [
+          await givenAsset({ size: 10 }),
+          await givenAsset({ size: 20 }),
+          await givenAsset({ size: 10 }),
+          await givenAsset({ size: 20 }),
+          await givenAsset({ size: 10 }),
+        ];
+
+        // A descending order breaks ties descending too, so the scan keeps one direction.
+        const expected = [...rows].sort(
+          (left, right) => right.size - left.size || (left.id < right.id ? 1 : -1),
+        );
+
+        expect(await walk(2, { size: "desc" })).toEqual(expected);
+      });
+
+      it("walks an explicit id order descending", async () => {
+        const rows = byId([await givenAsset(), await givenAsset(), await givenAsset()]).reverse();
+
+        expect(await walk(2, { id: "desc" })).toEqual(rows);
+      });
+
+      it("walks a composite order with mixed directions without repeating or skipping rows", async () => {
+        const rows = [
+          await givenAsset({ key: "a.png", size: 10 }),
+          await givenAsset({ key: "b.png", size: 10 }),
+          await givenAsset({ key: "a.png", size: 20 }),
+          await givenAsset({ key: "b.png", size: 20 }),
+          await givenAsset({ key: "a.png", size: 10 }),
+        ];
+
+        // Size ascending, then key descending, then the id descending to break the last tie.
+        const expected = [...rows].sort((left, right) => {
+          if (left.size !== right.size) return left.size - right.size;
+          if (left.key !== right.key) return left.key < right.key ? 1 : -1;
+
+          return left.id < right.id ? 1 : -1;
+        });
+
+        expect(await walk(2, { size: "asc", key: "desc" })).toEqual(expected);
+      });
+
+      it("rejects a cursor read in a different order", async () => {
+        await givenAsset();
+        await givenAsset();
+
+        const first = await db.assets.paginate({ limit: 1, orderBy: { size: "asc" } });
+        const cursor = first.nextCursor ?? undefined;
+
+        await expect(
+          db.assets.paginate({ limit: 1, cursor, orderBy: { key: "asc" } }),
+        ).rejects.toThrow(TypeError);
+        await expect(
+          db.assets.paginate({ limit: 1, cursor, orderBy: { size: "desc" } }),
+        ).rejects.toThrow(TypeError);
+      });
+
+      it("rejects a cursor that is not a page token", async () => {
+        await expect(db.assets.paginate({ limit: 1, cursor: "not-a-page-token" })).rejects.toThrow(
+          TypeError,
+        );
+      });
+
+      it("rejects an orderBy key the entities do not have", async () => {
+        await givenAsset();
+
+        await expect(
+          db.assets.paginate({ limit: 1, orderBy: { nope: "asc" } as unknown as OrderBy<Asset> }),
+        ).rejects.toThrow(TypeError);
       });
     });
 
@@ -283,10 +371,10 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
       /** Every row the repository hands out, page by page; bounded so a stuck cursor fails. */
       const walk = async (limit: number) => {
         const seen: Asset[] = [];
-        let cursor: AssetCursor | undefined;
+        let cursor: string | undefined;
 
         for (let pages = 0; pages < 10; pages++) {
-          const { items, nextCursor } = await db.assetsNewest.list({ limit, cursor });
+          const { items, nextCursor } = await db.assetsNewest.paginate({ limit, cursor });
           seen.push(...items);
 
           if (nextCursor === null) return seen;
@@ -297,15 +385,15 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
         throw new Error("paging did not advance");
       };
 
-      it("returns the newest rows and a cursor carrying both parts", async () => {
+      it("returns the newest rows and the opaque cursor that continues them", async () => {
         await givenAsset({ createdAt: at(1) });
         const newer = await givenAsset({ createdAt: at(2) });
         const newest = await givenAsset({ createdAt: at(3) });
 
-        const page = await db.assetsNewest.list({ limit: 2 });
+        const page = await db.assetsNewest.paginate({ limit: 2 });
 
         expect(page.items).toEqual([newest, newer]);
-        expect(page.nextCursor).toEqual({ createdAt: newer.createdAt, id: newer.id });
+        expect(page.nextCursor).toBeTypeOf("string");
       });
 
       it("breaks a timestamp tie with the id instead of skipping a row", async () => {
@@ -331,7 +419,7 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
         expect(await walk(2)).toEqual(rows);
       });
 
-      it("pages a filtered set in the same order", async () => {
+      it("pages a where clause in the same order", async () => {
         const createdAt = at(7);
         const matching = newestFirst([
           await givenAsset({ createdAt, size: 10 }),
@@ -339,17 +427,37 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
         ]);
         await givenAsset({ createdAt: at(8), size: 20 });
 
-        const page = await db.assetsNewest.list({ limit: 1, filter: { size: 10 } });
+        const page = await db.assetsNewest.paginate({ limit: 1, where: { size: 10 } });
 
         expect(page.items).toEqual([matching[0]]);
-        expect(page.nextCursor).toEqual({ createdAt, id: matching[0]?.id });
+        expect(page.nextCursor).toBeTypeOf("string");
+      });
+
+      it("overrides the repository's default order at the request", async () => {
+        const oldest = await givenAsset({ createdAt: at(1) });
+        const newest = await givenAsset({ createdAt: at(2) });
+
+        const page = await db.assetsNewest.paginate({ limit: 2, orderBy: { createdAt: "asc" } });
+
+        expect(page.items).toEqual([oldest, newest]);
+      });
+
+      it("rejects a cursor read in another order", async () => {
+        await givenAsset();
+        await givenAsset();
+
+        const first = await db.assets.paginate({ limit: 1 });
+
+        await expect(
+          db.assetsNewest.paginate({ limit: 1, cursor: first.nextCursor ?? undefined }),
+        ).rejects.toThrow(TypeError);
       });
 
       it("keeps walking when rows change behind the cursor", async () => {
         const cursorRow = await givenAsset({ createdAt: at(2) });
         const next = await givenAsset({ createdAt: at(1) });
 
-        const first = await db.assetsNewest.list({ limit: 1 });
+        const first = await db.assetsNewest.paginate({ limit: 1 });
         expect(first.items).toEqual([cursorRow]);
 
         // A newer row sorts before the cursor, so this walk must not serve it; an older one
@@ -358,7 +466,7 @@ export function describeRepositoryContract<TContext extends RepositoryContext>(
         const older = await givenAsset({ createdAt: at(0) });
         await db.assetsNewest.delete([cursorRow.id]);
 
-        const rest = await db.assetsNewest.list({
+        const rest = await db.assetsNewest.paginate({
           limit: 5,
           cursor: first.nextCursor ?? undefined,
         });

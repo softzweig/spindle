@@ -5,8 +5,8 @@ import { describe, expect, expectTypeOf, it, test } from "vitest";
 import type { Asset } from "../../../core/test/contract/repository.contract.js";
 import { type JsonPatch, mergeJson, mergeJsonDeep } from "../../src/pg-core/json.js";
 import { PostgresRepository } from "../../src/pg-core/repositories.js";
-import { type CreatedAtCursor, pagingByCreatedAt, type RowEntity } from "../../src/repository.js";
-import { assets } from "../support/assets.js";
+import type { RowEntity } from "../../src/repository.js";
+import { type AssetFilter, assets } from "../support/assets.js";
 
 type Query = { sql: string; params: unknown[] };
 
@@ -19,13 +19,15 @@ const createProxy = (queries: Query[] = [], answer: () => unknown[][] = () => []
   });
 
 describe("PostgresRepository.of", () => {
-  it("takes the entity and cursor from the paging spec", () => {
-    const repository = PostgresRepository.of(createProxy(), assets, pagingByCreatedAt<Asset>);
+  it("keeps a narrowed entity and its default order", () => {
+    const repository = PostgresRepository.of<typeof assets, AssetFilter, Asset>(
+      createProxy(),
+      assets,
+      { orderBy: { createdAt: "desc" } },
+    );
 
     expectTypeOf(repository.findMany).returns.toEqualTypeOf<Promise<Asset[]>>();
-    expectTypeOf(repository.list).returns.toEqualTypeOf<
-      Promise<Page<Asset, CreatedAtCursor<Asset>>>
-    >();
+    expectTypeOf(repository.paginate).returns.toEqualTypeOf<Promise<Page<Asset>>>();
   });
 
   it("defaults to the row itself instead of widening it with `Entity`", () => {
@@ -36,17 +38,24 @@ describe("PostgresRepository.of", () => {
     expectTypeOf<RowEntity<typeof assets>>().toEqualTypeOf<typeof assets.$inferSelect>();
   });
 
-  it("pages in the order its paging spec declares", async () => {
+  it("pages in the default order the options declare", async () => {
     const queries: Query[] = [];
-    const repository = PostgresRepository.of(
-      createProxy(queries),
-      assets,
-      pagingByCreatedAt<Asset>,
-    );
+    const repository = PostgresRepository.of(createProxy(queries), assets, {
+      orderBy: { createdAt: "desc" },
+    });
 
-    await repository.list({ limit: 1 });
+    await repository.paginate({ limit: 1 });
 
     expect(queries[0]?.sql).toContain('order by "assets"."created_at" desc, "assets"."id" desc');
+  });
+
+  it("orders by a field a request names", async () => {
+    const queries: Query[] = [];
+    const repository = PostgresRepository.of(createProxy(queries), assets);
+
+    await repository.paginate({ limit: 1, orderBy: { size: "asc" } });
+
+    expect(queries[0]?.sql).toContain('order by "assets"."size" asc, "assets"."id" asc');
   });
 });
 
