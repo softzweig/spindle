@@ -4,6 +4,7 @@ import {
   encodeCursor,
   type FetchPageRequest,
   type OrderBy,
+  SpindlePaginationError,
 } from "../../src/repository/pagination.js";
 import { AbstractRepository } from "../../src/repository/repository.abstract.js";
 import { RepositoryError } from "../../src/repository/repository.error.js";
@@ -291,13 +292,16 @@ describe("AbstractRepository paginate", () => {
 
     const first = await repository.paginate({ limit: 1 });
 
-    await expect(
-      repository.paginate({
+    const error = await repository
+      .paginate({
         limit: 1,
         cursor: first.nextCursor ?? undefined,
         orderBy: { age: "asc" },
-      }),
-    ).rejects.toThrow("cursor does not match the requested orderBy");
+      })
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(SpindlePaginationError);
+    expect(error).toMatchObject({ message: "cursor does not match the requested orderBy" });
   });
 
   it("rejects a cursor read in the opposite direction", async () => {
@@ -312,14 +316,16 @@ describe("AbstractRepository paginate", () => {
         cursor: first.nextCursor ?? undefined,
         orderBy: { age: "desc" },
       }),
-    ).rejects.toThrow("cursor does not match the requested orderBy");
+    ).rejects.toThrow(SpindlePaginationError);
     expect(repository.fetchPageCalls).toHaveLength(1);
   });
 
   it("rejects a cursor that is not a page token", async () => {
     const repository = createRepository();
 
-    await expect(repository.paginate({ limit: 2, cursor: "nope" })).rejects.toThrow(TypeError);
+    await expect(repository.paginate({ limit: 2, cursor: "nope" })).rejects.toThrow(
+      SpindlePaginationError,
+    );
   });
 
   it("rejects an orderBy direction that is not asc or desc", async () => {
@@ -327,7 +333,7 @@ describe("AbstractRepository paginate", () => {
 
     await expect(
       repository.paginate({ limit: 2, orderBy: { age: "up" } as unknown as OrderBy<User> }),
-    ).rejects.toThrow('orderBy direction for "age" must be "asc" or "desc"');
+    ).rejects.toThrow(SpindlePaginationError);
   });
 
   it("rejects a page size that is not a positive integer", async () => {

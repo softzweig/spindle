@@ -1,4 +1,8 @@
-import type { EntityFilter, OrderBy } from "@softzweig/spindle-core/repository";
+import {
+  type EntityFilter,
+  type OrderBy,
+  SpindlePaginationError,
+} from "@softzweig/spindle-core/repository";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   type Asset,
@@ -207,9 +211,14 @@ describe("MemoryRepository", () => {
       await notes.insert({ id: "n_1", meta: { author: "Ada" } });
       await notes.insert({ id: "n_2", meta: { author: "Grace" } });
 
-      await expect(
-        notes.paginate({ limit: 2, orderBy: { meta: "asc" } as unknown as OrderBy<Note> }),
-      ).rejects.toThrow("orderBy values must be strings, numbers, booleans or dates");
+      const error = await notes
+        .paginate({ limit: 2, orderBy: { meta: "asc" } as unknown as OrderBy<Note> })
+        .catch((thrown: unknown) => thrown);
+
+      expect(error).toBeInstanceOf(SpindlePaginationError);
+      expect(error).toMatchObject({
+        message: "orderBy values must be strings, numbers, booleans or dates",
+      });
     });
 
     it("rejects an orderBy key the rows do not have", async () => {
@@ -217,7 +226,7 @@ describe("MemoryRepository", () => {
 
       await expect(
         assets.paginate({ limit: 2, orderBy: { nope: "asc" } as unknown as OrderBy<Asset> }),
-      ).rejects.toThrow('orderBy property "nope" has no matching field');
+      ).rejects.toThrow(SpindlePaginationError);
     });
   });
 });

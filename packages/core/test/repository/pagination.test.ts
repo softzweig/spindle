@@ -4,6 +4,7 @@ import {
   encodeCursor,
   type OrderBy,
   resolveOrder,
+  SpindlePaginationError,
   toPage,
 } from "../../src/repository/pagination.js";
 import type { Entity } from "../../src/repository/repository.js";
@@ -100,29 +101,55 @@ describe("cursor codec", () => {
     const token = (payload: unknown) =>
       Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 
-    expect(() => decodeCursor(token(null))).toThrow(TypeError);
-    expect(() => decodeCursor(token([]))).toThrow(TypeError);
-    expect(() => decodeCursor(token({}))).toThrow(TypeError);
-    expect(() => decodeCursor(token({ o: "size", v: [] }))).toThrow(TypeError);
-    expect(() => decodeCursor(token({ o: [["size", "asc"]], v: "size" }))).toThrow(TypeError);
-    expect(() => decodeCursor(token({ o: [[1, "asc"]], v: [1] }))).toThrow(TypeError);
-    expect(() => decodeCursor(token({ o: [["size", "up"]], v: [1] }))).toThrow(TypeError);
-    expect(() => decodeCursor(token({ o: [["size", "asc", "id"]], v: [1] }))).toThrow(TypeError);
-    expect(() => decodeCursor(token({ o: [["size", "asc"]], v: [] }))).toThrow(TypeError);
-    expect(() => decodeCursor(token({ o: [["size", "asc"]], v: [{}] }))).toThrow(TypeError);
+    expect(() => decodeCursor(token(null))).toThrow(SpindlePaginationError);
+    expect(() => decodeCursor(token([]))).toThrow(SpindlePaginationError);
+    expect(() => decodeCursor(token({}))).toThrow(SpindlePaginationError);
+    expect(() => decodeCursor(token({ o: "size", v: [] }))).toThrow(SpindlePaginationError);
+    expect(() => decodeCursor(token({ o: [["size", "asc"]], v: "size" }))).toThrow(
+      SpindlePaginationError,
+    );
+    expect(() => decodeCursor(token({ o: [[1, "asc"]], v: [1] }))).toThrow(SpindlePaginationError);
+    expect(() => decodeCursor(token({ o: [["size", "up"]], v: [1] }))).toThrow(
+      SpindlePaginationError,
+    );
+    expect(() => decodeCursor(token({ o: [["size", "asc", "id"]], v: [1] }))).toThrow(
+      SpindlePaginationError,
+    );
+    expect(() => decodeCursor(token({ o: [["size", "asc"]], v: [] }))).toThrow(
+      SpindlePaginationError,
+    );
+    expect(() => decodeCursor(token({ o: [["size", "asc"]], v: [{}] }))).toThrow(
+      SpindlePaginationError,
+    );
     expect(() =>
       decodeCursor(token({ o: [["size", "asc"]], v: [{ $date: 1, extra: 2 }] })),
-    ).toThrow(TypeError);
+    ).toThrow(SpindlePaginationError);
     expect(() =>
       decodeCursor(token({ o: [["size", "asc"]], v: [{ $date: "yesterday" }] })),
-    ).toThrow(TypeError);
+    ).toThrow(SpindlePaginationError);
   });
 
   it("refuses to encode values a cursor cannot carry", () => {
-    expect(() => encodeCursor(order, [{ nested: true }])).toThrow(TypeError);
-    expect(() => encodeCursor(order, [undefined])).toThrow(TypeError);
-    expect(() => encodeCursor(order, [Number.NaN])).toThrow(TypeError);
-    expect(() => encodeCursor(order, [new Date(Number.NaN)])).toThrow(TypeError);
+    expect(() => encodeCursor(order, [{ nested: true }])).toThrow(SpindlePaginationError);
+    expect(() => encodeCursor(order, [undefined])).toThrow(SpindlePaginationError);
+    expect(() => encodeCursor(order, [Number.NaN])).toThrow(SpindlePaginationError);
+    expect(() => encodeCursor(order, [new Date(Number.NaN)])).toThrow(SpindlePaginationError);
+  });
+});
+
+describe("SpindlePaginationError", () => {
+  it("is a named TypeError thrown for a refused order or token", () => {
+    const error = new SpindlePaginationError("cursor is not a valid page token");
+
+    expect(error).toBeInstanceOf(TypeError);
+    expect(error).toMatchObject({
+      name: "SpindlePaginationError",
+      message: "cursor is not a valid page token",
+    });
+    expect(() => resolveOrder<Row>({ name: "up" } as unknown as OrderBy<Row>, {})).toThrow(
+      SpindlePaginationError,
+    );
+    expect(() => decodeCursor("not-a-token")).toThrow(SpindlePaginationError);
   });
 });
 

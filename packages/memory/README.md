@@ -95,7 +95,9 @@ last key unless the order names it, so a page resumes after its last row instead
 or repeating one. A default order is passed to the constructor as `{ orderBy }`. `paginate`
 asks for one row more than the page holds, which is what tells a full page from the last
 one, and the cursor is an opaque token that carries the resolved order with the last row's
-sort values.
+sort values. An `orderBy` key the rows do not have, an order value that cannot be compared
+or a malformed cursor throws `SpindlePaginationError`, a `TypeError` a transport can remap
+to a client error.
 
 ## Transactions
 

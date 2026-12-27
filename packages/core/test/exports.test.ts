@@ -17,6 +17,7 @@ describe("public module surface", () => {
     expect(repository.decodeCursor).toBeTypeOf("function");
     expect(repository.encodeCursor).toBeTypeOf("function");
     expect(repository.resolveOrder).toBeTypeOf("function");
+    expect(repository.SpindlePaginationError).toBeTypeOf("function");
     expect(repository.toPage).toBeTypeOf("function");
   });
 
