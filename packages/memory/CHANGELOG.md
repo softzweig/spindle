@@ -1,5 +1,16 @@
 # @softzweig/spindle-memory
 
+## 0.3.1
+
+### Patch Changes
+
+- [#39](https://github.com/softzweig/spindle/pull/39) [`8c748e2`](https://github.com/softzweig/spindle/commit/8c748e2fc9502aae31fa8dfd8abbe9a9adc2896f) Thanks [@vinznt](https://github.com/vinznt)! - Add `SpindlePaginationError`, a `TypeError` subclass thrown for every page request the
+  pagination layer refuses: a malformed cursor, a cursor read in another order, an `orderBy`
+  key or value a backend cannot walk, and a sort value a cursor cannot carry. A transport can
+  match it to remap a bad page request to a client error without catching every `TypeError`.
+- Updated dependencies [[`8c748e2`](https://github.com/softzweig/spindle/commit/8c748e2fc9502aae31fa8dfd8abbe9a9adc2896f)]:
+  - @softzweig/spindle-core@0.3.1
+
 ## 0.3.0
 
 ### Minor Changes
