@@ -162,6 +162,15 @@ The cursor carries the relevance score and id under the fixed logical order
 query or filters. Returned entities do not gain or lose fields, including fields named `rank`
 or `relevance`, which the internal ranking stays separate from.
 
+Three modes are available. Prefix search (the default, described below) is the right choice
+for long content: its GIN `tsvector` index cost does not grow with the length of the matched
+text. Contains matching finds literal substrings of any token length, for short fields such
+as names, addresses and references; see [Contains matching](#contains-matching). Fuzzy
+matching adds typo tolerance for short fields, and works best when the query is selective;
+see [Fuzzy matching](#fuzzy-matching) and the
+[performance notes](#performance-and-when-to-use-contains-and-fuzzy-search) before pointing
+either text mode at long content.
+
 `buildSearchVector` is optional. `vector` may return any Drizzle `SQL` expression or an
 existing `tsvector` column, and the repository runs the search on its current database handle
 so it participates in `transaction`.
@@ -203,7 +212,8 @@ be used directly in a Drizzle GIN expression index definition and is recognized 
 using the same vector and configuration:
 
 ```ts
-import { index, pgTable, text } from "drizzle-orm/pg-core";
+import { pgTable, text } from "drizzle-orm/pg-core";
+import { buildSearchVector, searchVectorIndex } from "@softzweig/spindle-drizzle/pg-core";
 
 const locations = pgTable(
   "locations",
@@ -214,8 +224,8 @@ const locations = pgTable(
     description: text("description"),
   },
   (t) => [
-    index("locations_search_idx").using(
-      "gin",
+    searchVectorIndex(
+      "locations_search_idx",
       buildSearchVector([t.name, t.formattedAddress, t.description]),
     ),
   ],
@@ -227,8 +237,9 @@ The same expression can define a stored generated `tsvector` column with
 keeps it in sync on every write:
 
 ```ts
-import { type SQL } from "drizzle-orm";
-import { customType, index, pgTable, text } from "drizzle-orm/pg-core";
+import { type SQL, sql } from "drizzle-orm";
+import { customType, pgTable, text } from "drizzle-orm/pg-core";
+import { buildSearchVector, searchVectorIndex } from "@softzweig/spindle-drizzle/pg-core";
 
 const tsvector = customType<{ data: string; driverData: string }>({
   dataType: () => "tsvector",
@@ -246,7 +257,7 @@ const locations = pgTable(
         buildSearchVector([locations.name, locations.formattedAddress, locations.description]),
     ),
   },
-  (t) => [index("locations_search_idx").using("gin", t.searchVector)],
+  (t) => [searchVectorIndex("locations_search_idx", sql`(${t.searchVector})`)],
 );
 
 const page = await locationsRepository.search({
@@ -255,6 +266,322 @@ const page = await locationsRepository.search({
   limit: 25,
 });
 ```
+
+### Contains matching
+
+Contains matching returns rows whose text contains every query token as a case-insensitive
+substring. Unlike prefix search it matches anywhere inside a word, so `"depot 42"` finds
+`"Hauptdepot 42"`, and tokens shorter than three characters such as `"42"` are matched
+instead of dropped. It is opt-in per request: pass `mode: "contains"` and a `text` target
+instead of `vector`:
+
+```ts
+import { PostgresRepository, buildSearchText } from "@softzweig/spindle-drizzle/pg-core";
+
+const locations = PostgresRepository.of(db, locationsTable);
+
+const page = await locations.search({
+  where: { organizationId },
+  query: "depot 42",
+  text: (t) => buildSearchText([t.name, t.formattedAddress]),
+  mode: "contains",
+  limit: 25,
+  cursor,
+});
+```
+
+`where`, `limit`, `cursor` and the returned page work as they do for prefix search.
+
+#### How contains matching works
+
+`query` is tokenized like prefix search: Unicode letters and numbers, lowercased. Every
+token must appear literally in the text target, combined with AND. Matching is
+case-insensitive and exact about spelling: `"Baustoffunion"` contains `"stoffunion"` and
+`"union"`, but `"Baustofunion"` does not match (use [Fuzzy matching](#fuzzy-matching) for
+typos). Tokens of any length participate, so house numbers and short codes are kept. An
+empty or punctuation-only query returns an empty page without querying.
+
+Contains matching needs no `pg_trgm` functions; the extension is only required for the
+trigram GIN index that accelerates substring checks. The same `searchTextIndex` index over
+the request's `text` target also serves fuzzy matching, so one index covers both modes (see
+[Indexing](#indexing)).
+
+#### Contains ranking and weights
+
+Contains relevance is the average per-token weighted literal field coverage across the A to
+D fields `buildSearchText` assigns: a field that contains the token literally contributes
+its factor (A 1.0, B 0.4, C 0.2, D 0.1), fields without the token contribute nothing, and
+scores are normalized by the sum of the factors so a match in every field scores 1. Pass
+`weights` to rank across the original columns when `text` is a column or custom expression;
+it overrides the weights a `buildSearchText` target carries. Weights rank matches without
+restricting which fields match. Without weighted fields every match scores 1 and `id`
+ascending breaks ties. The `buildSearchText` and `weights` examples under
+[Text targets and custom weights](#text-targets-and-custom-weights) apply to contains and
+fuzzy requests alike.
+
+### Fuzzy matching
+
+Prefix search matches from the beginning of a word and is exact about spelling. Fuzzy
+matching trades that exactness for typo tolerance: built on PostgreSQL's `pg_trgm`
+extension, it finds words anywhere in the text by substring or similarity, so `"union"`
+matches `"Baustoffunion"` and `"Baustofunion"` matches it too. For literal substring
+matching without typo tolerance, use [Contains matching](#contains-matching). The extension
+and the trigram index that keeps fuzzy search fast are covered in [Indexing](#indexing)
+below.
+
+Fuzzy matching is meant for short fields and selective queries; see
+[Performance and when to use contains and fuzzy search](#performance-and-when-to-use-contains-and-fuzzy-search)
+for the measurements and limits before applying it to long content.
+
+> Warning (!): fuzzy matching is inperformant compared to the other modes. It works `~500ms` up until
+> a tested row count of 1M rows, but is dependent fully on the complexity of the weights and the
+> length of the content. For body search, prefer `prefix` mode.
+
+Fuzzy matching is opt-in per request: pass `mode: "fuzzy"` and a `text` target instead of
+`vector`:
+
+```ts
+import { PostgresRepository, buildSearchText } from "@softzweig/spindle-drizzle/pg-core";
+
+const locations = PostgresRepository.of(db, locationsTable);
+
+const page = await locations.search({
+  where: { organizationId },
+  query: "union",
+  text: (t) => buildSearchText([t.name, t.formattedAddress]),
+  mode: "fuzzy",
+  limit: 25,
+  cursor,
+});
+```
+
+`where`, `limit`, `cursor` and the returned page work as they do for prefix search. Text
+search configurations (`config`) do not apply to trigram matching.
+
+#### How matching works
+
+Fuzzy search tokenizes `query` the same way as prefix search: Unicode letters and numbers,
+lowercased. Every token must match, combined with AND. A token matches when it appears
+anywhere in the text as a case-insensitive substring, or when its `pg_trgm` word similarity
+against the text reaches PostgreSQL's `pg_trgm.word_similarity_threshold` (0.6 by default).
+Repository `where` filters apply alongside the match.
+
+Tokens shorter than three characters are ignored, because `pg_trgm` indexes trigrams and
+those need at least three characters. A query that is empty, punctuation only or made only
+of short tokens returns an empty page without querying the database.
+
+#### Ranking and weights
+
+Matches are ordered by relevance, highest first, with `id` ascending as the tie-breaker.
+Relevance is the average per-token score, weighted across the ranked fields. A token that
+occurs literally in the searched text as a case-insensitive substring is scored from literal
+field coverage instead of similarity: each weighted field that contains the token literally
+contributes its field factor (A 1.0, B 0.4, C 0.2, D 0.1), fields without the token
+contribute nothing, and `word_similarity` is not called for that token. When the token does
+not occur literally, each field is scored by `word_similarity` times its factor. Scores are
+normalized by the sum of the field factors, so a literal match in every field scores 1 and a
+fuzzy match in every field scores up to 1. When no weighted fields are known, for example a
+plain text column searched without `weights`, the score is the average per-token score
+against the whole text: 1 for a literal occurrence and `word_similarity` otherwise.
+
+Weights affect ranking only. Every field still participates in matching, so a match in a
+lower-weighted field is returned, just ranked below an equally good match in a
+higher-weighted field. Paging works like prefix search: the response returns a `nextCursor`
+with the same cursor format and validation, and callers reset it when `query`, `where` or
+the weights change.
+
+`buildSearchText` concatenates fields with spaces, coalescing null values to empty strings,
+and assigns them weights the same way `buildSearchVector` does. Implicit weighting gives A
+through D by position, for up to four fields:
+
+```ts
+const searchText = (t: typeof locationsTable) => buildSearchText([t.name, t.formattedAddress]);
+```
+
+Here `name` gets weight A and `formattedAddress` weight B, so a `name` match ranks above a
+`formattedAddress` match. Pass the function as `text` in the request. Explicit weighting
+groups fields under the weight they receive, for example a post title before its content:
+
+```ts
+const searchText = (t: typeof postsTable) => buildSearchText({ A: [t.title], C: [t.content] });
+```
+
+### Text targets and custom weights
+
+`text` accepts a column, any Drizzle `SQL` expression, or a callback receiving the table,
+for both contains and fuzzy requests. A `buildSearchText` target carries the weighted fields
+ranking uses. A column or custom SQL expression is ranked as one text, so pass `weights` to
+rank across the original columns instead. `weights` takes an implicit or explicit field
+list, or a callback receiving the table, and overrides the weights a `buildSearchText`
+target carries. Matching and ranking are independent: `text` decides what is matched,
+`weights` decides how the fields are scored.
+
+For large tables, store the concatenation in a generated column, so index checks read the
+stored text instead of recomputing the expression for every candidate row. The generated
+column expression provides the text for contains and fuzzy requests; the request's `weights`
+pick the fields that rank and how strongly:
+
+```ts
+import { type SQL } from "drizzle-orm";
+import { pgTable, text } from "drizzle-orm/pg-core";
+import { buildSearchText, searchTextIndex } from "@softzweig/spindle-drizzle/pg-core";
+
+const locationsTable = pgTable(
+  "locations",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    formattedAddress: text("formatted_address"),
+    description: text("description"),
+    searchText: text("search_text").generatedAlwaysAs(
+      (): SQL =>
+        buildSearchText([
+          locationsTable.name,
+          locationsTable.formattedAddress,
+          locationsTable.description,
+        ]),
+    ),
+  },
+  (t) => [searchTextIndex("locations_search_trgm_idx", t.searchText)],
+);
+
+const page = await locations.search({
+  query: "union",
+  text: (t) => t.searchText,
+  weights: (t) => ({ A: [t.name], C: [t.description] }),
+  mode: "contains",
+  limit: 25,
+});
+```
+
+Without a generated column, `buildSearchText` references columns by bare name, so the same
+callback expression works directly in a GIN expression index and as the request `text`.
+Because the expression carries its own weights, ranking needs no `weights` option:
+
+```ts
+const locationsTable = pgTable(
+  "locations",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    formattedAddress: text("formatted_address"),
+  },
+  (t) => [
+    searchTextIndex("locations_search_trgm_idx", buildSearchText([t.name, t.formattedAddress])),
+  ],
+);
+```
+
+### Indexing
+
+Contains and fuzzy matching share the same `searchTextIndex` GIN index over the request's
+`text` expression or column: `gin_trgm_ops` accelerates both the substring checks in contains
+mode and the word similarity check in fuzzy mode. `searchTextIndex` creates that index for a
+text expression or a text column, while `searchVectorIndex` creates a GIN index for a
+`tsvector` expression or a `sql`-wrapped tsvector column. Fuzzy matching requires the
+PostgreSQL `pg_trgm` extension; contains matching works without it, but the trigram index
+needs the extension for either mode. Spindle does not create extensions or indexes; add them
+in your migrations, for example `create extension if not exists pg_trgm`.
+
+For the planner to use the trigram index, the indexed expression must match the request's
+`text`: index the generated column the request reads, or the exact expression the `text`
+callback builds. When `text` is custom SQL, build the index over that same expression.
+
+Ranking still reads the fields of matching rows, but a token that occurs literally is scored
+from field coverage checks without calling `word_similarity`. Weights only affect ranking,
+never the indexed text expression.
+
+### Performance and when to use contains and fuzzy search
+
+Prefer prefix search for long content. Prefix matching works on indexed `tsvector` tokens,
+so its cost tracks the number of matching rows, not the length of the text. Contains
+matching reads the text for every candidate row and checks each token as a substring, so its
+cost grows with text length; fuzzy matching additionally evaluates `word_similarity`, whose
+cost grows with text length too. `pg_trgm` selectivity estimates are coarse, so on broad
+queries over long columns the planner tends to choose a sequential scan and evaluates the
+substring or similarity checks for every row.
+
+Keep contains and fuzzy matching for short fields (names, addresses, references, tags,
+codes, titles) and for selective queries, where the estimated number of matching rows is
+low: a rare token, an infix fragment, a typo lookup or a query narrowed by a `where` filter.
+Contains matching is the cheaper of the two and keeps numeric tokens such as house numbers;
+fuzzy matching adds typo tolerance. Use either with caution on long columns and common
+tokens that match a large fraction of the table. When long content needs typo tolerance,
+match it with prefix search and keep fuzzy matching on the short fields, or rank by the
+short fields with `weights`.
+
+Measured with the bundled benchmark script
+(`pnpm --filter @softzweig/spindle-drizzle bench:search -- --rows 10000 --runs 3`) on PGlite
+(PostgreSQL compiled to WebAssembly, so absolute values are higher than a native server;
+read the differences between scenarios) with GIN indexes for all modes and `limit: 25`.
+
+Posts, 10,000 rows (title and ~300 character body):
+
+| Scenario                                | Prefix | Contains |  Fuzzy |
+| --------------------------------------- | -----: | -------: | -----: |
+| Broad query `logistik hamburg`          | 4.3 ms |    59 ms | 396 ms |
+| Rare token `nordwindhafen`              | 0.9 ms |   1.6 ms |  11 ms |
+| Infix `windhafen` / typo `nordwindhafe` |      - |   1.5 ms |  11 ms |
+| Broad query with typo `logistk hamburg` |      - |        - | 824 ms |
+
+Places, 10,000 rows (name, address and ~100 character description):
+
+| Scenario                                 | Prefix | Contains |  Fuzzy |
+| ---------------------------------------- | -----: | -------: | -----: |
+| `hamburg` (17% of rows match)            | 3.1 ms |   7.0 ms | 157 ms |
+| `hamburg depot` (8% of rows match)       | 2.5 ms |   7.0 ms | 177 ms |
+| `baustoffunion` (0.2% of rows match)     |      - |   1.2 ms | 4.6 ms |
+| Infix `stoffunion` (0.2% of rows match)  |      - |   1.1 ms |      - |
+| Numeric token `42`                       |      - |  13.4 ms |      - |
+| `hamburg`, filtered to one organization  |      - |   3.7 ms |  18 ms |
+| Typo `baustofunion` (0.2% of rows match) |      - |        - | 5.9 ms |
+
+The main difference is the similarity arm: on the 10,000-row posts fixture, the broad
+fuzzy query takes 396 ms against 59 ms for contains and 4.3 ms for prefix, while a broad
+query whose tokens match only by similarity takes 824 ms. Contains matching stays a small
+multiple of prefix search on short fields, and remains cheap for infix fragments and short
+numeric tokens where the trigram index cannot use a two-character pattern.
+
+Larger scale, measured with the bundled benchmark script
+(`pnpm --filter @softzweig/spindle-drizzle bench:search -- --rows 1000000 --tables places --runs 1`),
+which seeds generated search columns and GIN indexes in PGlite:
+
+| Scenario (1,000,000 places)               | Prefix | Contains |  Fuzzy |
+| ----------------------------------------- | -----: | -------: | -----: |
+| `hamburg` (17% of rows match)             | 372 ms |   722 ms | 1.08 s |
+| `hamburg depot` (8% of rows match)        | 278 ms |   708 ms | 2.24 s |
+| `hamburg`, filtered to one organization   |      - |   399 ms | 424 ms |
+| `baustoffunion` (0.2% of rows match)      |      - |    27 ms |  46 ms |
+| Infix `stoffunion` (0.2% of rows match)   |      - |    12 ms |      - |
+| Numeric token `42`                        |      - |   1.27 s |      - |
+| `baustofunion` (typo, 0.2% of rows match) |      - |        - | 140 ms |
+
+Where the query is selective enough, the planner serves the trigram GIN index (selective
+contains queries and the fuzzy plans use it); the 1M `42` query has no trigrams to index, so
+it scans the table, and broad queries over long content may also choose a sequential scan.
+Even with the index the heap has to be read and scored for every candidate row. PGlite runs
+in WebAssembly, which is several times slower than a native server: on the same 1M-row
+fixture in native PostgreSQL 18, `hamburg depot` takes 484 ms with weighted fuzzy ranking,
+and selective fuzzy queries take 25 to 89 ms. The script is meant for comparing scenarios
+and catching regressions; use `--json` for machine-readable lines and `--tables` or
+`--filter` to narrow a run.
+
+> This was tested on my (@vinznt's) desktop 01/01/2027 with following specs:
+> Ryzen 9 9950 X3D, 64GB DDR5-6000, ROG CROSSHAIR X870E Hero
+
+### Request reference
+
+Contains and fuzzy requests:
+
+| Field     | Required | Description                                                                                                                       |
+| --------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`    | yes      | `"contains"` for case-insensitive substring matching, or `"fuzzy"` for typo-tolerant trigram matching.                            |
+| `query`   | yes      | The user search string; tokenized and lowercased before it reaches SQL.                                                           |
+| `text`    | yes      | A column, a Drizzle `SQL` expression or a `(table) => ...` callback returning what to match.                                      |
+| `weights` | no       | Weighted fields for contains and fuzzy ranking (or a `(table) => ...` callback); overrides weights on a `buildSearchText` target. |
+
+Requests also carry the usual page request fields: `limit` (required), and the optional
+`where` filter and `cursor`.
 
 ## Transactions
 

@@ -1,11 +1,19 @@
 import { PGlite } from "@electric-sql/pglite";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { encodeCursor, SpindlePaginationError } from "@softzweig/spindle-core/repository";
 import { type SQL, sql } from "drizzle-orm";
-import { customType, index, integer, pgTable, text } from "drizzle-orm/pg-core";
+import { customType, integer, pgTable, text } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pglite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { PostgresRepository } from "../../src/pg-core/repositories.js";
-import { buildSearchVector } from "../../src/pg-core/search.js";
+import {
+  buildSearchText,
+  buildSearchVector,
+  PostgresRepository,
+  type SearchText,
+  type SearchWeights,
+  searchTextIndex,
+  searchVectorIndex,
+} from "../../src/pg-core/index.js";
 import { createIndexSql, createTableSql, renderIndexExpression } from "../support/drizzle-ddl.js";
 
 const places = pgTable("places", {
@@ -45,12 +53,12 @@ const indexedPlaces = pgTable(
     description: text("description"),
   },
   (t) => [
-    index("indexed_places_search_gin").using(
-      "gin",
+    searchVectorIndex(
+      "indexed_places_search_gin",
       buildSearchVector([t.name, t.formattedAddress, t.description]),
     ),
-    index("indexed_places_english_gin").using(
-      "gin",
+    searchVectorIndex(
+      "indexed_places_english_gin",
       buildSearchVector([t.name], { config: "english" }),
     ),
   ],
@@ -75,7 +83,47 @@ const generatedPlaces = pgTable(
           ]),
       ),
   },
-  (t) => [index("generated_places_search_gin").using("gin", t.searchVector)],
+  (t) => [searchVectorIndex("generated_places_search_gin", sql`(${t.searchVector})`)],
+);
+
+const trigramPlaces = pgTable(
+  "trigram_places",
+  {
+    id: text("id").primaryKey(),
+    organizationId: text("organization_id").notNull(),
+    name: text("name").notNull(),
+    reference: text("reference"),
+    formattedAddress: text("formatted_address"),
+    description: text("description"),
+  },
+  (t) => [
+    searchTextIndex(
+      "trigram_places_search_trgm",
+      buildSearchText([t.name, t.formattedAddress, t.description]),
+    ),
+  ],
+);
+
+const generatedTextPlaces = pgTable(
+  "generated_text_places",
+  {
+    id: text("id").primaryKey(),
+    organizationId: text("organization_id").notNull(),
+    name: text("name").notNull(),
+    formattedAddress: text("formatted_address"),
+    description: text("description"),
+    searchText: text("search_text")
+      .notNull()
+      .generatedAlwaysAs(
+        (): SQL =>
+          buildSearchText([
+            generatedTextPlaces.name,
+            generatedTextPlaces.formattedAddress,
+            generatedTextPlaces.description,
+          ]),
+      ),
+  },
+  (t) => [searchTextIndex("generated_text_places_search_trgm", t.searchText)],
 );
 
 type PlaceRow = typeof places.$inferSelect;
@@ -103,7 +151,7 @@ async function explainWithSequentialScanDisabled(
 }
 
 describe("pg-core ranked search", () => {
-  const client = new PGlite();
+  const client = new PGlite({ extensions: { pg_trgm } });
   const db = drizzle(client);
   const placesRepository = PostgresRepository.of(db, places);
   const documentsRepository = PostgresRepository.of(db, documents);
@@ -111,6 +159,8 @@ describe("pg-core ranked search", () => {
 
   const vector = (t: typeof places) =>
     buildSearchVector([t.name, t.formattedAddress, t.description]);
+  const searchText = (t: typeof places) =>
+    buildSearchText([t.name, t.formattedAddress, t.description]);
 
   const seedPlace = async (overrides: Partial<PlaceRow> = {}) => {
     const row: PlaceRow = {
@@ -134,10 +184,23 @@ describe("pg-core ranked search", () => {
     Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 
   beforeAll(async () => {
-    for (const table of [places, documents, ranked, indexedPlaces, generatedPlaces]) {
+    await client.exec("create extension if not exists pg_trgm");
+    for (const table of [
+      places,
+      documents,
+      ranked,
+      indexedPlaces,
+      generatedPlaces,
+      trigramPlaces,
+      generatedTextPlaces,
+    ]) {
       await db.execute(sql.raw(createTableSql(table)));
     }
     await db.execute(sql.raw(createIndexSql(generatedPlaces, "generated_places_search_gin")));
+    await db.execute(sql.raw(createIndexSql(trigramPlaces, "trigram_places_search_trgm")));
+    await db.execute(
+      sql.raw(createIndexSql(generatedTextPlaces, "generated_text_places_search_trgm")),
+    );
   });
 
   beforeEach(async () => {
@@ -146,536 +209,2134 @@ describe("pg-core ranked search", () => {
     await db.delete(ranked);
     await db.delete(indexedPlaces);
     await db.delete(generatedPlaces);
+    await db.delete(trigramPlaces);
+    await db.delete(generatedTextPlaces);
   });
 
   afterAll(async () => {
     await client.close();
   });
 
-  it("ranks higher implicit weights above lower ones", async () => {
-    await seedPlace({ id: "p_name", name: "Hamburg Depot" });
-    await seedPlace({
-      id: "p_address",
-      name: "Other",
-      formattedAddress: "Hamburg Depot",
-    });
-    await seedPlace({ id: "p_description", name: "Else", description: "Hamburg Depot" });
-
-    const page = await placesRepository.search({
-      query: "hamburg",
-      vector,
-      limit: 10,
-    });
-
-    expect(ids(page.items)).toEqual(["p_name", "p_address", "p_description"]);
-  });
-
-  it("ranks fields by explicit weights", async () => {
-    const explicit = (t: typeof places) => buildSearchVector({ A: [t.reference], B: [t.name] });
-
-    await seedPlace({ id: "p_name", name: "target", reference: "other" });
-    await seedPlace({ id: "p_reference", name: "other", reference: "target" });
-
-    const page = await placesRepository.search({
-      query: "target",
-      vector: explicit,
-      limit: 10,
-    });
-
-    expect(ids(page.items)).toEqual(["p_reference", "p_name"]);
-  });
-
-  it("matches every token across concatenated fields", async () => {
-    const concatenated = (t: typeof places) => buildSearchVector({ A: [t.name, t.reference] });
-    const both = await seedPlace({ id: "p_both", name: "Hamburg", reference: "Depot" });
-    await seedPlace({ id: "p_partial", name: "Hamburg", reference: "Port" });
-
-    const page = await placesRepository.search({
-      query: "hamburg depot",
-      vector: concatenated,
-      limit: 10,
-    });
-
-    expect(page.items).toEqual([both]);
-  });
-
-  it("matches prefixes, multiple tokens, normalized case and Unicode letters", async () => {
-    const munich = await seedPlace({
-      id: "p_munich",
-      name: "München Hauptbahnhof",
-      formattedAddress: "Bäckerei Straße",
-    });
-    await seedPlace({ id: "p_other", name: "Berlin Ostbahnhof" });
-
-    const prefix = await placesRepository.search({
-      query: "münch",
-      vector,
-      limit: 10,
-    });
-    expect(prefix.items).toEqual([munich]);
-
-    const multi = await placesRepository.search({
-      query: "MÜNCHEN HAUPT",
-      vector,
-      limit: 10,
-    });
-    expect(multi.items).toEqual([munich]);
-
-    const address = await placesRepository.search({
-      query: "bäck",
-      vector,
-      limit: 10,
-    });
-    expect(address.items).toEqual([munich]);
-
-    const partial = await placesRepository.search({
-      query: "hamburg depot",
-      vector,
-      limit: 10,
-    });
-    expect(partial.items).toEqual([]);
-  });
-
-  it("returns an empty page for empty and punctuation-only queries", async () => {
-    await seedPlace();
-
-    for (const query of ["", "   ", "!!! --- ;;;", "& | ! ( ) :*"]) {
-      await expect(placesRepository.search({ query, vector, limit: 5 })).resolves.toEqual({
-        items: [],
-        nextCursor: null,
+  describe("prefix mode", () => {
+    it("ranks higher implicit weights above lower ones", async () => {
+      await seedPlace({ id: "p_name", name: "Hamburg Depot" });
+      await seedPlace({
+        id: "p_address",
+        name: "Other",
+        formattedAddress: "Hamburg Depot",
       });
-    }
-  });
+      await seedPlace({ id: "p_description", name: "Else", description: "Hamburg Depot" });
 
-  it("treats search operators as text and keeps SQL injection as a bound value", async () => {
-    const both = await seedPlace({ id: "p_both", name: "Hamburg Depot" });
-    const hamburg = await seedPlace({ id: "p_hamburg", name: "Hamburg Port" });
-    const berlin = await seedPlace({ id: "p_berlin", name: "Berlin" });
-
-    const orQuery = await placesRepository.search({
-      query: "hamburg | port",
-      vector,
-      limit: 10,
-    });
-    expect(orQuery.items).toEqual([hamburg]);
-
-    const negated = await placesRepository.search({
-      query: "!berlin",
-      vector,
-      limit: 10,
-    });
-    expect(negated.items).toEqual([berlin]);
-
-    const prefixed = await placesRepository.search({
-      query: "hamburg:* & depot:*",
-      vector,
-      limit: 10,
-    });
-    expect(prefixed.items).toEqual([both]);
-
-    const injected = await placesRepository.search({
-      query: "hamburg'; drop table places; --",
-      vector,
-      limit: 10,
-    });
-    expect(injected.items).toEqual([]);
-    await expect(placesRepository.count({})).resolves.toBe(3);
-  });
-
-  it("combines search matching with existing repository filters", async () => {
-    const wanted = await seedPlace({ id: "p_a", organizationId: "org_1" });
-    await seedPlace({ id: "p_b", organizationId: "org_2" });
-
-    const page = await placesRepository.search({
-      where: { organizationId: "org_1" },
-      query: "hamburg",
-      vector,
-      limit: 10,
-    });
-
-    expect(page.items).toEqual([wanted]);
-  });
-
-  it("uses the repository's current executor inside a transaction", async () => {
-    await expect(
-      placesRepository.transaction(async (context) => {
-        const scoped = placesRepository.withContext(context);
-        await scoped.insert({
-          id: "p_tx",
-          organizationId: "org_1",
-          name: "Hamburg Transaction",
-          reference: null,
-          formattedAddress: null,
-          description: null,
-        });
-
-        const page = await scoped.search({
-          query: "hamburg",
-          vector,
-          limit: 10,
-        });
-        expect(ids(page.items)).toEqual(["p_tx"]);
-
-        throw new Error("rollback");
-      }),
-    ).rejects.toThrow("rollback");
-
-    const after = await placesRepository.search({
-      query: "hamburg",
-      vector,
-      limit: 10,
-    });
-    expect(after.items).toEqual([]);
-  });
-
-  it("paginates tied relevance values deterministically by id ascending", async () => {
-    await seedPlace({ id: "p_c" });
-    await seedPlace({ id: "p_a" });
-    await seedPlace({ id: "p_b" });
-
-    const first = await placesRepository.search({
-      query: "hamburg depot",
-      vector,
-      limit: 2,
-    });
-    expect(ids(first.items)).toEqual(["p_a", "p_b"]);
-    expect(first.nextCursor).toBeTypeOf("string");
-
-    const second = await placesRepository.search({
-      query: "hamburg depot",
-      vector,
-      limit: 2,
-      cursor: first.nextCursor ?? undefined,
-    });
-    expect(ids(second.items)).toEqual(["p_c"]);
-    expect(second.nextCursor).toBeNull();
-  });
-
-  it("walks multiple pages without duplicates or gaps", async () => {
-    await seedPlace({ id: "p_1", name: "Hamburg Depot Hamburg Hamburg" });
-    await seedPlace({ id: "p_2", name: "Hamburg Depot" });
-    await seedPlace({ id: "p_3", name: "Hamburg", formattedAddress: "Depot" });
-    await seedPlace({ id: "p_4", name: "Other", description: "Hamburg Depot" });
-    await seedPlace({ id: "p_5", name: "Hamburg Depot", reference: "Depot" });
-
-    const all = await placesRepository.search({
-      query: "hamburg depot",
-      vector,
-      limit: 100,
-    });
-    const walked: string[] = [];
-    let cursor: string | undefined;
-
-    for (let index = 0; index < 10; index++) {
       const page = await placesRepository.search({
+        query: "hamburg",
+        vector,
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_name", "p_address", "p_description"]);
+    });
+
+    it("ranks fields by explicit weights", async () => {
+      const explicit = (t: typeof places) => buildSearchVector({ A: [t.reference], B: [t.name] });
+
+      await seedPlace({ id: "p_name", name: "target", reference: "other" });
+      await seedPlace({ id: "p_reference", name: "other", reference: "target" });
+
+      const page = await placesRepository.search({
+        query: "target",
+        vector: explicit,
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_reference", "p_name"]);
+    });
+
+    it("matches every token across concatenated fields", async () => {
+      const concatenated = (t: typeof places) => buildSearchVector({ A: [t.name, t.reference] });
+      const both = await seedPlace({ id: "p_both", name: "Hamburg", reference: "Depot" });
+      await seedPlace({ id: "p_partial", name: "Hamburg", reference: "Port" });
+
+      const page = await placesRepository.search({
+        query: "hamburg depot",
+        vector: concatenated,
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([both]);
+    });
+
+    it("matches prefixes, multiple tokens, normalized case and Unicode letters", async () => {
+      const munich = await seedPlace({
+        id: "p_munich",
+        name: "München Hauptbahnhof",
+        formattedAddress: "Bäckerei Straße",
+      });
+      await seedPlace({ id: "p_other", name: "Berlin Ostbahnhof" });
+
+      const prefix = await placesRepository.search({
+        query: "münch",
+        vector,
+        limit: 10,
+      });
+      expect(prefix.items).toEqual([munich]);
+
+      const multi = await placesRepository.search({
+        query: "MÜNCHEN HAUPT",
+        vector,
+        limit: 10,
+      });
+      expect(multi.items).toEqual([munich]);
+
+      const address = await placesRepository.search({
+        query: "bäck",
+        vector,
+        limit: 10,
+      });
+      expect(address.items).toEqual([munich]);
+
+      const partial = await placesRepository.search({
+        query: "hamburg depot",
+        vector,
+        limit: 10,
+      });
+      expect(partial.items).toEqual([]);
+    });
+
+    it("returns an empty page for empty and punctuation-only queries", async () => {
+      await seedPlace();
+
+      for (const query of ["", "   ", "!!! --- ;;;", "& | ! ( ) :*"]) {
+        await expect(placesRepository.search({ query, vector, limit: 5 })).resolves.toEqual({
+          items: [],
+          nextCursor: null,
+        });
+      }
+    });
+
+    it("treats search operators as text and keeps SQL injection as a bound value", async () => {
+      const both = await seedPlace({ id: "p_both", name: "Hamburg Depot" });
+      const hamburg = await seedPlace({ id: "p_hamburg", name: "Hamburg Port" });
+      const berlin = await seedPlace({ id: "p_berlin", name: "Berlin" });
+
+      const orQuery = await placesRepository.search({
+        query: "hamburg | port",
+        vector,
+        limit: 10,
+      });
+      expect(orQuery.items).toEqual([hamburg]);
+
+      const negated = await placesRepository.search({
+        query: "!berlin",
+        vector,
+        limit: 10,
+      });
+      expect(negated.items).toEqual([berlin]);
+
+      const prefixed = await placesRepository.search({
+        query: "hamburg:* & depot:*",
+        vector,
+        limit: 10,
+      });
+      expect(prefixed.items).toEqual([both]);
+
+      const injected = await placesRepository.search({
+        query: "hamburg'; drop table places; --",
+        vector,
+        limit: 10,
+      });
+      expect(injected.items).toEqual([]);
+      await expect(placesRepository.count({})).resolves.toBe(3);
+    });
+
+    it("combines matching with existing repository filters", async () => {
+      const wanted = await seedPlace({ id: "p_a", organizationId: "org_1" });
+      await seedPlace({ id: "p_b", organizationId: "org_2" });
+
+      const page = await placesRepository.search({
+        where: { organizationId: "org_1" },
+        query: "hamburg",
+        vector,
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([wanted]);
+    });
+
+    it("uses the repository's current executor inside a transaction", async () => {
+      await expect(
+        placesRepository.transaction(async (context) => {
+          const scoped = placesRepository.withContext(context);
+          await scoped.insert({
+            id: "p_tx",
+            organizationId: "org_1",
+            name: "Hamburg Transaction",
+            reference: null,
+            formattedAddress: null,
+            description: null,
+          });
+
+          const page = await scoped.search({
+            query: "hamburg",
+            vector,
+            limit: 10,
+          });
+          expect(ids(page.items)).toEqual(["p_tx"]);
+
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow("rollback");
+
+      const after = await placesRepository.search({
+        query: "hamburg",
+        vector,
+        limit: 10,
+      });
+      expect(after.items).toEqual([]);
+    });
+
+    it("paginates tied relevance values deterministically by id ascending", async () => {
+      await seedPlace({ id: "p_c" });
+      await seedPlace({ id: "p_a" });
+      await seedPlace({ id: "p_b" });
+
+      const first = await placesRepository.search({
         query: "hamburg depot",
         vector,
         limit: 2,
-        cursor,
       });
-      walked.push(...ids(page.items));
+      expect(ids(first.items)).toEqual(["p_a", "p_b"]);
+      expect(first.nextCursor).toBeTypeOf("string");
 
-      if (page.nextCursor === null) break;
-      cursor = page.nextCursor;
-    }
-
-    expect(walked).toEqual(ids(all.items));
-    expect(new Set(walked)).toEqual(new Set(["p_1", "p_2", "p_3", "p_4", "p_5"]));
-  });
-
-  it("rejects invalid limits, malformed cursors, incompatible orders and bad relevance", async () => {
-    await seedPlace({ id: "p_a" });
-    await seedPlace({ id: "p_b" });
-
-    await expect(placesRepository.search({ query: "hamburg", vector, limit: 0 })).rejects.toThrow(
-      RangeError,
-    );
-    await expect(
-      placesRepository.search({
-        query: "hamburg",
+      const second = await placesRepository.search({
+        query: "hamburg depot",
         vector,
-        limit: 5,
-        cursor: "not-a-token",
-      }),
-    ).rejects.toThrow(SpindlePaginationError);
-
-    const idCursor = encodeCursor([{ key: "id", direction: "asc" }], ["p_a"]);
-    await expect(
-      placesRepository.search({
-        query: "hamburg",
-        vector,
-        limit: 5,
-        cursor: idCursor,
-      }),
-    ).rejects.toThrow(SpindlePaginationError);
-
-    const regular = await placesRepository.paginate({ limit: 1 });
-    await expect(
-      placesRepository.search({
-        query: "hamburg",
-        vector,
-        limit: 1,
-        cursor: regular.nextCursor ?? undefined,
-      }),
-    ).rejects.toThrow(SpindlePaginationError);
-
-    const search = await placesRepository.search({
-      query: "hamburg",
-      vector,
-      limit: 1,
+        limit: 2,
+        cursor: first.nextCursor ?? undefined,
+      });
+      expect(ids(second.items)).toEqual(["p_c"]);
+      expect(second.nextCursor).toBeNull();
     });
-    await expect(
-      placesRepository.paginate({
-        limit: 1,
-        cursor: search.nextCursor ?? undefined,
-      }),
-    ).rejects.toThrow(SpindlePaginationError);
 
-    for (const relevance of [null, "0.5", true, { $date: 1 }]) {
-      const cursor = token({
-        o: [
-          ["$search.relevance", "desc"],
-          ["id", "asc"],
-        ],
-        v: [relevance, "p_a"],
+    it("walks multiple pages without duplicates or gaps", async () => {
+      await seedPlace({ id: "p_1", name: "Hamburg Depot Hamburg Hamburg" });
+      await seedPlace({ id: "p_2", name: "Hamburg Depot" });
+      await seedPlace({ id: "p_3", name: "Hamburg", formattedAddress: "Depot" });
+      await seedPlace({ id: "p_4", name: "Other", description: "Hamburg Depot" });
+      await seedPlace({ id: "p_5", name: "Hamburg Depot", reference: "Depot" });
+
+      const all = await placesRepository.search({
+        query: "hamburg depot",
+        vector,
+        limit: 100,
       });
+      const walked: string[] = [];
+      let cursor: string | undefined;
 
+      for (let index = 0; index < 10; index++) {
+        const page = await placesRepository.search({
+          query: "hamburg depot",
+          vector,
+          limit: 2,
+          cursor,
+        });
+        walked.push(...ids(page.items));
+
+        if (page.nextCursor === null) break;
+        cursor = page.nextCursor;
+      }
+
+      expect(walked).toEqual(ids(all.items));
+      expect(new Set(walked)).toEqual(new Set(["p_1", "p_2", "p_3", "p_4", "p_5"]));
+    });
+
+    it("rejects invalid limits, malformed cursors, incompatible orders and bad relevance", async () => {
+      await seedPlace({ id: "p_a" });
+      await seedPlace({ id: "p_b" });
+
+      await expect(placesRepository.search({ query: "hamburg", vector, limit: 0 })).rejects.toThrow(
+        RangeError,
+      );
       await expect(
         placesRepository.search({
           query: "hamburg",
           vector,
           limit: 5,
-          cursor,
+          cursor: "not-a-token",
         }),
       ).rejects.toThrow(SpindlePaginationError);
-    }
-  });
 
-  it("preserves entity fields named rank and relevance", async () => {
-    await rankedRepository.insert({
-      id: "r_1",
-      name: "Hamburg Depot",
-      rank: 7,
-      relevance: 3,
+      const idCursor = encodeCursor([{ key: "id", direction: "asc" }], ["p_a"]);
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          vector,
+          limit: 5,
+          cursor: idCursor,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+
+      const regular = await placesRepository.paginate({ limit: 1 });
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          vector,
+          limit: 1,
+          cursor: regular.nextCursor ?? undefined,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+
+      const search = await placesRepository.search({
+        query: "hamburg",
+        vector,
+        limit: 1,
+      });
+      await expect(
+        placesRepository.paginate({
+          limit: 1,
+          cursor: search.nextCursor ?? undefined,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+
+      for (const relevance of [null, "0.5", true, { $date: 1 }]) {
+        const cursor = token({
+          o: [
+            ["$search.relevance", "desc"],
+            ["id", "asc"],
+          ],
+          v: [relevance, "p_a"],
+        });
+
+        await expect(
+          placesRepository.search({
+            query: "hamburg",
+            vector,
+            limit: 5,
+            cursor,
+          }),
+        ).rejects.toThrow(SpindlePaginationError);
+      }
     });
-    await rankedRepository.insert({
-      id: "r_2",
-      name: "Hamburg Depot",
-      rank: 2,
-      relevance: 9,
+
+    it("preserves entity fields named rank and relevance", async () => {
+      await rankedRepository.insert({
+        id: "r_1",
+        name: "Hamburg Depot",
+        rank: 7,
+        relevance: 3,
+      });
+      await rankedRepository.insert({
+        id: "r_2",
+        name: "Hamburg Depot",
+        rank: 2,
+        relevance: 9,
+      });
+
+      const page = await rankedRepository.search({
+        query: "hamburg",
+        vector: (t) => buildSearchVector([t.name]),
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([
+        { id: "r_1", name: "Hamburg Depot", rank: 7, relevance: 3 },
+        { id: "r_2", name: "Hamburg Depot", rank: 2, relevance: 9 },
+      ]);
     });
 
-    const page = await rankedRepository.search({
-      query: "hamburg",
-      vector: (t) => buildSearchVector([t.name]),
-      limit: 10,
+    it("supports custom SQL search vectors", async () => {
+      const combined = await seedPlace({ id: "p_1", name: "Hamburg", reference: "Depot" });
+      await seedPlace({ id: "p_2", name: "Hamburg", reference: "Port" });
+      const custom = (t: typeof places) =>
+        sql`to_tsvector('simple', coalesce(${t.name}, '') || ' ' || coalesce(${t.reference}, ''))`;
+
+      const page = await placesRepository.search({
+        query: "hamburg depot",
+        vector: custom,
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([combined]);
     });
 
-    expect(page.items).toEqual([
-      { id: "r_1", name: "Hamburg Depot", rank: 7, relevance: 3 },
-      { id: "r_2", name: "Hamburg Depot", rank: 2, relevance: 9 },
-    ]);
-  });
-
-  it("supports custom SQL search vectors", async () => {
-    const combined = await seedPlace({ id: "p_1", name: "Hamburg", reference: "Depot" });
-    await seedPlace({ id: "p_2", name: "Hamburg", reference: "Port" });
-    const custom = (t: typeof places) =>
-      sql`to_tsvector('simple', coalesce(${t.name}, '') || ' ' || coalesce(${t.reference}, ''))`;
-
-    const page = await placesRepository.search({
-      query: "hamburg depot",
-      vector: custom,
-      limit: 10,
-    });
-
-    expect(page.items).toEqual([combined]);
-  });
-
-  it("supports an existing tsvector column", async () => {
-    await db.execute(sql`
+    it("supports an existing tsvector column", async () => {
+      await db.execute(sql`
       insert into ${documents} ("id", "title", "search") values
         (${"d_1"}, ${"Hamburg"}, to_tsvector('simple', ${"Hamburg Depot"})),
         (${"d_2"}, ${"Berlin"}, to_tsvector('simple', ${"Berlin Port"}))
     `);
 
-    const page = await documentsRepository.search({
-      query: "hamburg",
-      vector: (t) => t.search,
-      limit: 10,
+      const page = await documentsRepository.search({
+        query: "hamburg",
+        vector: (t) => t.search,
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["d_1"]);
+      expect(page.items[0]?.search).toContain("hamburg");
     });
 
-    expect(ids(page.items)).toEqual(["d_1"]);
-    expect(page.items[0]?.search).toContain("hamburg");
-  });
-
-  it("supports a generatedAlwaysAs search vector column", async () => {
-    const captured: Array<{ query: string; params: unknown[] }> = [];
-    const generatedDb = drizzle(client, {
-      logger: {
-        logQuery(query, params) {
-          captured.push({ query, params });
+    it("supports a generatedAlwaysAs search vector column", async () => {
+      const captured: Array<{ query: string; params: unknown[] }> = [];
+      const generatedDb = drizzle(client, {
+        logger: {
+          logQuery(query, params) {
+            captured.push({ query, params });
+          },
         },
-      },
-    });
-    const generatedRepository = PostgresRepository.of(generatedDb, generatedPlaces);
-    const named = await generatedRepository.insert({
-      id: "gp_name",
-      organizationId: "org_1",
-      name: "Hamburg Depot",
-      formattedAddress: null,
-      description: null,
-    });
-    expect(named.searchVector).toContain("'hamburg':1A");
-
-    await generatedRepository.insert({
-      id: "gp_address",
-      organizationId: "org_1",
-      name: "Other",
-      formattedAddress: "Hamburg Depot",
-      description: null,
-    });
-    captured.length = 0;
-
-    const page = await generatedRepository.search({
-      query: "hamburg",
-      vector: (t) => t.searchVector,
-      limit: 10,
-    });
-    expect(ids(page.items)).toEqual(["gp_name", "gp_address"]);
-
-    const searchQuery = captured.find(({ query }) => query.includes("to_tsquery"));
-    expect(searchQuery).toBeDefined();
-    if (!searchQuery) throw new Error("expected a captured generated search query");
-    expect(searchQuery.query).toContain(`"generated_places"."search_vector"`);
-    expect(
-      await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
-    ).toContain("generated_places_search_gin");
-
-    const patched = await generatedRepository.patch("gp_name", { name: "Berlin Port" });
-    expect(patched.searchVector).toContain("'berlin':1A");
-
-    const after = await generatedRepository.search({
-      query: "hamburg",
-      vector: (t) => t.searchVector,
-      limit: 10,
-    });
-    expect(ids(after.items)).toEqual(["gp_address"]);
-  });
-
-  it("uses simple by default and supports a custom text search configuration", async () => {
-    await seedPlace({ id: "p_run", name: "run" });
-    const simpleVector = (t: typeof places) => buildSearchVector([t.name]);
-
-    const simple = await placesRepository.search({
-      query: "running",
-      vector: simpleVector,
-      limit: 10,
-    });
-    expect(simple.items).toEqual([]);
-
-    const english = await placesRepository.search({
-      query: "running",
-      config: "english",
-      vector: (t, config) => buildSearchVector([t.name], { config }),
-      limit: 10,
-    });
-    expect(ids(english.items)).toEqual(["p_run"]);
-  });
-
-  it("matches Drizzle-defined GIN expression indexes and proves eligibility with EXPLAIN", async () => {
-    const captured: Array<{ query: string; params: unknown[] }> = [];
-    const loggedDb = drizzle(client, {
-      logger: {
-        logQuery(query, params) {
-          captured.push({ query, params });
-        },
-      },
-    });
-    const repository = PostgresRepository.of(loggedDb, indexedPlaces);
-
-    try {
-      await db.execute(sql.raw(createIndexSql(indexedPlaces, "indexed_places_search_gin")));
-      await db.execute(sql.raw(createIndexSql(indexedPlaces, "indexed_places_english_gin")));
-
-      const hamburg: IndexedPlaceRow = {
-        id: "p_hamburg",
+      });
+      const generatedRepository = PostgresRepository.of(generatedDb, generatedPlaces);
+      const named = await generatedRepository.insert({
+        id: "gp_name",
         organizationId: "org_1",
         name: "Hamburg Depot",
-        reference: null,
-        formattedAddress: "Hafenstraße 1",
-        description: null,
-      };
-      await repository.insert(hamburg);
-      await repository.insert({
-        id: "p_berlin",
-        organizationId: "org_1",
-        name: "Berlin Port",
-        reference: null,
         formattedAddress: null,
         description: null,
       });
-      await repository.insert({
-        id: "p_run",
+      expect(named.searchVector).toContain("'hamburg':1A");
+
+      await generatedRepository.insert({
+        id: "gp_address",
         organizationId: "org_1",
-        name: "run",
-        reference: null,
-        formattedAddress: null,
+        name: "Other",
+        formattedAddress: "Hamburg Depot",
         description: null,
       });
       captured.length = 0;
 
-      const simpleVector = (t: typeof indexedPlaces) =>
-        buildSearchVector([t.name, t.formattedAddress, t.description]);
-      const page = await repository.search({
-        query: "hamburg depot",
-        vector: simpleVector,
+      const page = await generatedRepository.search({
+        query: "hamburg",
+        vector: (t) => t.searchVector,
         limit: 10,
       });
-      expect(page.items).toEqual([hamburg]);
+      expect(ids(page.items)).toEqual(["gp_name", "gp_address"]);
 
       const searchQuery = captured.find(({ query }) => query.includes("to_tsquery"));
       expect(searchQuery).toBeDefined();
-      if (!searchQuery) throw new Error("expected a captured search query");
-
-      const simpleExpression = renderIndexExpression(simpleVector(indexedPlaces));
-      expect(simpleExpression).not.toContain("::regconfig");
-      expect(searchQuery.query).toContain(simpleExpression);
-      expect(searchQuery.query).not.toContain("::regconfig");
-      expect(searchQuery.params).not.toContain("simple");
-
-      // The planner may legitimately prefer a sequential scan for such a small table; the
-      // forced plan only checks that the expression index is eligible for this predicate.
-      expect(await explain(client, searchQuery.query, searchQuery.params)).toBeTypeOf("string");
+      if (!searchQuery) throw new Error("expected a captured generated search query");
+      expect(searchQuery.query).toContain(`"generated_places"."search_vector"`);
       expect(
         await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
-      ).toContain("indexed_places_search_gin");
+      ).toContain("generated_places_search_gin");
 
-      captured.length = 0;
-      const englishPage = await repository.search({
+      const patched = await generatedRepository.patch("gp_name", { name: "Berlin Port" });
+      expect(patched.searchVector).toContain("'berlin':1A");
+
+      const after = await generatedRepository.search({
+        query: "hamburg",
+        vector: (t) => t.searchVector,
+        limit: 10,
+      });
+      expect(ids(after.items)).toEqual(["gp_address"]);
+    });
+
+    it("uses simple by default and supports a custom text search configuration", async () => {
+      await seedPlace({ id: "p_run", name: "run" });
+      const simpleVector = (t: typeof places) => buildSearchVector([t.name]);
+
+      const simple = await placesRepository.search({
+        query: "running",
+        vector: simpleVector,
+        limit: 10,
+      });
+      expect(simple.items).toEqual([]);
+
+      const english = await placesRepository.search({
         query: "running",
         config: "english",
         vector: (t, config) => buildSearchVector([t.name], { config }),
         limit: 10,
       });
-      expect(ids(englishPage.items)).toEqual(["p_run"]);
+      expect(ids(english.items)).toEqual(["p_run"]);
+    });
 
-      const englishQuery = captured.find(({ query }) => query.includes("to_tsquery"));
-      expect(englishQuery).toBeDefined();
-      if (!englishQuery) throw new Error("expected a captured english search query");
+    it("matches Drizzle-defined GIN expression indexes and proves eligibility with EXPLAIN", async () => {
+      const captured: Array<{ query: string; params: unknown[] }> = [];
+      const loggedDb = drizzle(client, {
+        logger: {
+          logQuery(query, params) {
+            captured.push({ query, params });
+          },
+        },
+      });
+      const repository = PostgresRepository.of(loggedDb, indexedPlaces);
 
-      const englishExpression = renderIndexExpression(
-        buildSearchVector([indexedPlaces.name], { config: "english" }),
-      );
-      expect(englishQuery.query).toContain(englishExpression);
-      expect(englishQuery.query).not.toContain("::regconfig");
+      try {
+        await db.execute(sql.raw(createIndexSql(indexedPlaces, "indexed_places_search_gin")));
+        await db.execute(sql.raw(createIndexSql(indexedPlaces, "indexed_places_english_gin")));
+
+        const hamburg: IndexedPlaceRow = {
+          id: "p_hamburg",
+          organizationId: "org_1",
+          name: "Hamburg Depot",
+          reference: null,
+          formattedAddress: "Hafenstraße 1",
+          description: null,
+        };
+        await repository.insert(hamburg);
+        await repository.insert({
+          id: "p_berlin",
+          organizationId: "org_1",
+          name: "Berlin Port",
+          reference: null,
+          formattedAddress: null,
+          description: null,
+        });
+        await repository.insert({
+          id: "p_run",
+          organizationId: "org_1",
+          name: "run",
+          reference: null,
+          formattedAddress: null,
+          description: null,
+        });
+        captured.length = 0;
+
+        const simpleVector = (t: typeof indexedPlaces) =>
+          buildSearchVector([t.name, t.formattedAddress, t.description]);
+        const page = await repository.search({
+          query: "hamburg depot",
+          vector: simpleVector,
+          limit: 10,
+        });
+        expect(page.items).toEqual([hamburg]);
+
+        const searchQuery = captured.find(({ query }) => query.includes("to_tsquery"));
+        expect(searchQuery).toBeDefined();
+        if (!searchQuery) throw new Error("expected a captured search query");
+
+        const simpleExpression = renderIndexExpression(simpleVector(indexedPlaces));
+        expect(simpleExpression).not.toContain("::regconfig");
+        expect(searchQuery.query).toContain(simpleExpression);
+        expect(searchQuery.query).not.toContain("::regconfig");
+        expect(searchQuery.params).not.toContain("simple");
+
+        // The planner may legitimately prefer a sequential scan for such a small table; the
+        // forced plan only checks that the expression index is eligible for this predicate.
+        expect(await explain(client, searchQuery.query, searchQuery.params)).toBeTypeOf("string");
+        expect(
+          await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
+        ).toContain("indexed_places_search_gin");
+
+        captured.length = 0;
+        const englishPage = await repository.search({
+          query: "running",
+          config: "english",
+          vector: (t, config) => buildSearchVector([t.name], { config }),
+          limit: 10,
+        });
+        expect(ids(englishPage.items)).toEqual(["p_run"]);
+
+        const englishQuery = captured.find(({ query }) => query.includes("to_tsquery"));
+        expect(englishQuery).toBeDefined();
+        if (!englishQuery) throw new Error("expected a captured english search query");
+
+        const englishExpression = renderIndexExpression(
+          buildSearchVector([indexedPlaces.name], { config: "english" }),
+        );
+        expect(englishQuery.query).toContain(englishExpression);
+        expect(englishQuery.query).not.toContain("::regconfig");
+        expect(
+          await explainWithSequentialScanDisabled(client, englishQuery.query, englishQuery.params),
+        ).toContain("indexed_places_english_gin");
+      } finally {
+        await client.exec("reset enable_seqscan");
+        await db.execute(sql.raw('drop index if exists "indexed_places_search_gin"'));
+        await db.execute(sql.raw('drop index if exists "indexed_places_english_gin"'));
+      }
+    });
+  });
+
+  describe("contains mode", () => {
+    it("matches infix substrings and short numeric tokens while prefix search stays unchanged", async () => {
+      const depot = await seedPlace({ id: "p_depot", name: "Hauptdepot 42" });
+      const other = await seedPlace({ id: "p_other", name: "Hauptdepot 43" });
+      await seedPlace({ id: "p_berlin", name: "Berlin Port" });
+
+      const prefix = await placesRepository.search({ query: "depot 42", vector, limit: 10 });
+      expect(prefix.items).toEqual([]);
+
+      const byQuery = await placesRepository.search({
+        query: "depot 42",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(byQuery.items).toEqual([depot]);
+
+      const byNumber = await placesRepository.search({
+        query: "42",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(byNumber.items).toEqual([depot]);
+
+      const otherNumber = await placesRepository.search({
+        query: "43",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(otherNumber.items).toEqual([other]);
+
+      const infix = await placesRepository.search({
+        query: "hauptde",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(infix.items)).toEqual(["p_depot", "p_other"]);
+    });
+
+    it("is exact about spelling while fuzzy mode still matches typos", async () => {
+      const baustoff = await seedPlace({ id: "p_baustoff", name: "Baustoffunion Hamburg" });
+      await seedPlace({ id: "p_other", name: "Hamburg Depot" });
+
+      const literal = await placesRepository.search({
+        query: "stoffunion",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(literal.items).toEqual([baustoff]);
+
+      const typo = await placesRepository.search({
+        query: "Baustofunion",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(typo.items).toEqual([]);
+
+      const fuzzy = await placesRepository.search({
+        query: "Baustofunion",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(fuzzy.items).toEqual([baustoff]);
+    });
+
+    it("ranks fields by implicit buildSearchText weights", async () => {
+      await seedPlace({ id: "p_desc", name: "Other", description: "Hamburg" });
+      await seedPlace({ id: "p_addr", name: "Other", formattedAddress: "Hamburg" });
+      await seedPlace({ id: "p_name", name: "Hamburg" });
+
+      const page = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_name", "p_addr", "p_desc"]);
+    });
+
+    it("ranks fields by explicit buildSearchText and request weights", async () => {
+      await seedPlace({ id: "p_a_name", name: "Hamburg" });
+      await seedPlace({ id: "p_z_desc", name: "Other", description: "Hamburg" });
+
+      const byDescription = await placesRepository.search({
+        query: "hamburg",
+        text: (t) => buildSearchText({ A: [t.description], C: [t.name] }),
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(byDescription.items)).toEqual(["p_z_desc", "p_a_name"]);
+
+      const byRequestWeights = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        weights: (t) => ({ A: [t.description], B: [t.name] }),
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(byRequestWeights.items)).toEqual(["p_z_desc", "p_a_name"]);
+    });
+
+    it("ranks all four implicit weights above one another", async () => {
+      await seedPlace({ id: "p_a", name: "Other", description: "target" });
+      await seedPlace({ id: "p_b", name: "Other", formattedAddress: "target" });
+      await seedPlace({ id: "p_c", name: "Other", reference: "target" });
+      await seedPlace({ id: "p_d", name: "target" });
+      const fourFieldText = (t: typeof places) =>
+        buildSearchText([t.name, t.reference, t.formattedAddress, t.description]);
+
+      const page = await placesRepository.search({
+        query: "target",
+        text: fourFieldText,
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_d", "p_c", "p_b", "p_a"]);
+    });
+
+    it("ranks fields grouped under the same weight equally", async () => {
+      await seedPlace({ id: "p_name", name: "target" });
+      await seedPlace({ id: "p_ref", name: "Other", reference: "target" });
+      await seedPlace({ id: "p_a_desc", name: "Other", description: "target" });
+
+      const page = await placesRepository.search({
+        query: "target",
+        text: (t) => buildSearchText({ A: [t.name, t.reference], C: [t.description] }),
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_name", "p_ref", "p_a_desc"]);
+    });
+
+    it("ranks multi-token matches across weighted fields", async () => {
+      await seedPlace({ id: "p_low", name: "Other", description: "Hamburg Depot" });
+      await seedPlace({ id: "p_split", name: "Hamburg", description: "Depot" });
+      await seedPlace({ id: "p_high", name: "Hamburg Depot" });
+
+      const page = await placesRepository.search({
+        query: "hamburg depot",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_high", "p_split", "p_low"]);
+    });
+
+    it("ranks matches in more weighted fields higher", async () => {
+      await seedPlace({ id: "p_a_name", name: "Hamburg" });
+      await seedPlace({ id: "p_z_both", name: "Hamburg", description: "Hamburg" });
+
+      const page = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_z_both", "p_a_name"]);
+    });
+
+    it("uses request weights to rank only and does not restrict which fields match", async () => {
+      await seedPlace({ id: "p_a", name: "Hauptdepot 42", description: "Other" });
+      await seedPlace({ id: "p_b", name: "Other", description: "Hauptdepot 42" });
+
+      const page = await placesRepository.search({
+        query: "depot 42",
+        text: searchText,
+        weights: (t) => ({ D: [t.description] }),
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_b", "p_a"]);
+    });
+
+    it("matches on the text target only, even when weights name other fields", async () => {
+      await seedPlace({ id: "p_ref", name: "Other", reference: "Hamburg" });
+
+      const page = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        weights: (t) => ({ A: [t.reference] }),
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([]);
+    });
+
+    it("accepts column, callback, static, SQL expression and custom weights", async () => {
+      await seedPlace({ id: "p_a", name: "Hauptdepot 42" });
+      await seedPlace({ id: "p_b", name: "Other", description: "Depot 42" });
+      const custom = (t: typeof places) =>
+        sql`lower(${t.name} || ' ' || coalesce(${t.description}, ''))`;
+
+      const byColumn = await placesRepository.search({
+        query: "depot",
+        text: places.name,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(byColumn.items)).toEqual(["p_a"]);
+
+      const byCallback = await placesRepository.search({
+        query: "42",
+        text: (t) => t.description,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(byCallback.items)).toEqual(["p_b"]);
+
+      const plainCustom = await placesRepository.search({
+        query: "depot 42",
+        text: custom,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(plainCustom.items)).toEqual(["p_a", "p_b"]);
+
+      const weightedCustom = await placesRepository.search({
+        query: "depot",
+        text: custom,
+        weights: (t) => ({ A: [t.description], C: [t.name] }),
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(weightedCustom.items)).toEqual(["p_b", "p_a"]);
+
+      const staticWeights = await placesRepository.search({
+        query: "depot",
+        text: custom,
+        weights: { A: [places.description], B: [places.name] },
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(staticWeights.items)).toEqual(["p_b", "p_a"]);
+
+      const arrayWeights = await placesRepository.search({
+        query: "depot",
+        text: custom,
+        weights: [places.description, places.name],
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(arrayWeights.items)).toEqual(["p_b", "p_a"]);
+
+      const expressionWeights = await placesRepository.search({
+        query: "depot",
+        text: custom,
+        weights: (t) => ({ A: [sql`lower(${t.description})`] }),
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(expressionWeights.items)).toEqual(["p_b", "p_a"]);
+    });
+
+    it("normalizes case and Unicode, splits punctuation and keeps short tokens", async () => {
+      const munich = await seedPlace({
+        id: "p_munich",
+        name: "München Hauptbahnhof",
+        formattedAddress: "Bäckerei Straße",
+      });
+      await seedPlace({ id: "p_other", name: "Berlin Ostbahnhof" });
+
+      const single = await placesRepository.search({
+        query: "münch",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(single.items).toEqual([munich]);
+
+      const multi = await placesRepository.search({
+        query: "MÜNCHEN HAUPT",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(multi.items).toEqual([munich]);
+
+      const address = await placesRepository.search({
+        query: "bäck",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(address.items).toEqual([munich]);
+
+      const decomposed = await placesRepository.search({
+        query: "Mu\u0308nchen",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(decomposed.items).toEqual([munich]);
+
+      const punctuated = await placesRepository.search({
+        query: "münchen-hauptbahnhof",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(punctuated.items).toEqual([munich]);
+
+      const repeated = await placesRepository.search({
+        query: "  münchen   münchen  ",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(repeated.items).toEqual([munich]);
+
+      const shortToken = await placesRepository.search({
+        query: "mü",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(shortToken.items).toEqual([munich]);
+    });
+
+    it("strips ILIKE wildcards, treats operators as text and keeps SQL injection bound", async () => {
+      const hundred = await seedPlace({ id: "p_100", name: "Hamburg 100" });
+      await seedPlace({ id: "p_200", name: "Hamburg 200" });
+      await seedPlace({ id: "p_depot", name: "Hamburg Depot" });
+
+      const wildcard = await placesRepository.search({
+        query: "100%",
+        text: (t) => t.name,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(wildcard.items).toEqual([hundred]);
+
+      const operators = await placesRepository.search({
+        query: "hamburg | depot",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(operators.items)).toContain("p_depot");
+      expect(operators.items).toHaveLength(1);
+
+      const injected = await placesRepository.search({
+        query: "hamburg'; drop table places; --",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(injected.items).toEqual([]);
+      await expect(placesRepository.count({})).resolves.toBe(3);
+    });
+
+    it("combines matching with existing repository filters", async () => {
+      const wanted = await seedPlace({
+        id: "p_wanted",
+        organizationId: "org_1",
+        name: "Hauptdepot 42",
+      });
+      await seedPlace({ id: "p_other", organizationId: "org_2", name: "Hauptdepot 42" });
+
+      const page = await placesRepository.search({
+        where: { organizationId: "org_1" },
+        query: "depot 42",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([wanted]);
+    });
+
+    it("uses the repository's current executor inside a transaction", async () => {
+      await expect(
+        placesRepository.transaction(async (context) => {
+          const scoped = placesRepository.withContext(context);
+          await scoped.insert({
+            id: "p_tx",
+            organizationId: "org_1",
+            name: "Hauptdepot 42",
+            reference: null,
+            formattedAddress: null,
+            description: null,
+          });
+
+          const page = await scoped.search({
+            query: "depot 42",
+            text: searchText,
+            mode: "contains",
+            limit: 10,
+          });
+          expect(ids(page.items)).toEqual(["p_tx"]);
+
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow("rollback");
+
+      const after = await placesRepository.search({
+        query: "depot 42",
+        text: searchText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(after.items).toEqual([]);
+    });
+
+    it("paginates tied relevance values deterministically by id ascending", async () => {
+      await seedPlace({ id: "p_c" });
+      await seedPlace({ id: "p_a" });
+      await seedPlace({ id: "p_b" });
+      const constantText = (t: typeof places) => t.name;
+
+      const first = await placesRepository.search({
+        query: "hamburg",
+        text: constantText,
+        mode: "contains",
+        limit: 2,
+      });
+      expect(ids(first.items)).toEqual(["p_a", "p_b"]);
+      expect(first.nextCursor).toBeTypeOf("string");
+
+      const second = await placesRepository.search({
+        query: "hamburg",
+        text: constantText,
+        mode: "contains",
+        limit: 2,
+        cursor: first.nextCursor ?? undefined,
+      });
+      expect(ids(second.items)).toEqual(["p_c"]);
+      expect(second.nextCursor).toBeNull();
+    });
+
+    it("walks weighted contains pages without duplicates or gaps", async () => {
+      await seedPlace({ id: "p_1", name: "Hamburg Depot Hamburg Hamburg" });
+      await seedPlace({ id: "p_2", name: "Hamburg Depot" });
+      await seedPlace({ id: "p_3", name: "Hamburg", formattedAddress: "Depot" });
+      await seedPlace({ id: "p_4", name: "Other", description: "Hamburg Depot" });
+      await seedPlace({ id: "p_5", name: "Hamburg Depot", reference: "Depot" });
+
+      const all = await placesRepository.search({
+        query: "hamburg depot",
+        text: searchText,
+        mode: "contains",
+        limit: 100,
+      });
+      const walked: string[] = [];
+      let cursor: string | undefined;
+
+      for (let index = 0; index < 10; index++) {
+        const page = await placesRepository.search({
+          query: "hamburg depot",
+          text: searchText,
+          mode: "contains",
+          limit: 2,
+          cursor,
+        });
+        walked.push(...ids(page.items));
+
+        if (page.nextCursor === null) break;
+        cursor = page.nextCursor;
+      }
+
+      expect(walked).toEqual(ids(all.items));
+      expect(new Set(walked)).toEqual(new Set(["p_1", "p_2", "p_3", "p_4", "p_5"]));
+    });
+
+    it("matches a Drizzle-built trigram expression index and proves eligibility with EXPLAIN", async () => {
+      const captured: Array<{ query: string; params: unknown[] }> = [];
+      const loggedDb = drizzle(client, {
+        logger: {
+          logQuery(query, params) {
+            captured.push({ query, params });
+          },
+        },
+      });
+      const repository = PostgresRepository.of(loggedDb, trigramPlaces);
+      const text = (t: typeof trigramPlaces) =>
+        buildSearchText([t.name, t.formattedAddress, t.description]);
+
+      await repository.insert({
+        id: "p_baustoff",
+        organizationId: "org_1",
+        name: "Baustoffunion Hamburg",
+        reference: null,
+        formattedAddress: "Hauptdepot 42",
+        description: null,
+      });
+      captured.length = 0;
+
+      const page = await repository.search({
+        query: "stoffunion 42",
+        text,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(page.items)).toEqual(["p_baustoff"]);
+
+      const searchQuery = captured.find(({ query }) => query.includes("ilike"));
+      expect(searchQuery).toBeDefined();
+      if (!searchQuery) throw new Error("expected a captured contains search query");
+      expect(searchQuery.query).toContain(renderIndexExpression(text(trigramPlaces)));
+      expect(searchQuery.query).not.toContain("word_similarity");
       expect(
-        await explainWithSequentialScanDisabled(client, englishQuery.query, englishQuery.params),
-      ).toContain("indexed_places_english_gin");
-    } finally {
-      await client.exec("reset enable_seqscan");
-      await db.execute(sql.raw('drop index if exists "indexed_places_search_gin"'));
-      await db.execute(sql.raw('drop index if exists "indexed_places_english_gin"'));
-    }
+        await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
+      ).toContain("trigram_places_search_trgm");
+
+      captured.length = 0;
+      const weightedText = (t: typeof trigramPlaces) =>
+        buildSearchText({ A: [t.name], B: [t.formattedAddress], C: [t.description] });
+      const weightedPage = await repository.search({
+        query: "stoffunion 42",
+        text: weightedText,
+        mode: "contains",
+        limit: 10,
+      });
+      expect(ids(weightedPage.items)).toEqual(["p_baustoff"]);
+
+      const weightedQuery = captured.find(({ query }) => query.includes("ilike"));
+      expect(weightedQuery).toBeDefined();
+      if (!weightedQuery) throw new Error("expected a captured weighted contains search query");
+      expect(weightedQuery.query).toContain("* 0.4");
+      expect(
+        await explainWithSequentialScanDisabled(client, weightedQuery.query, weightedQuery.params),
+      ).toContain("trigram_places_search_trgm");
+    });
+
+    it("indexes a generated search text column and ranks it with explicit weights", async () => {
+      const captured: Array<{ query: string; params: unknown[] }> = [];
+      const loggedDb = drizzle(client, {
+        logger: {
+          logQuery(query, params) {
+            captured.push({ query, params });
+          },
+        },
+      });
+      const repository = PostgresRepository.of(loggedDb, generatedTextPlaces);
+
+      const named = await repository.insert({
+        id: "p_a_name",
+        organizationId: "org_1",
+        name: "Baustoffunion",
+        formattedAddress: "Hauptdepot 42",
+        description: null,
+      });
+      expect(named.searchText).toBe("Baustoffunion Hauptdepot 42 ");
+      await repository.insert({
+        id: "p_z_desc",
+        organizationId: "org_1",
+        name: "Other",
+        formattedAddress: null,
+        description: "Baustoffunion",
+      });
+      captured.length = 0;
+
+      const page = await repository.search({
+        query: "baustoffunion",
+        text: (t) => t.searchText,
+        weights: (t) => ({ A: [t.description], C: [t.name] }),
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_z_desc", "p_a_name"]);
+
+      const searchQuery = captured.find(({ query }) => query.includes("ilike"));
+      expect(searchQuery).toBeDefined();
+      if (!searchQuery) throw new Error("expected a captured generated text contains query");
+      expect(searchQuery.query).toContain(`"generated_text_places"."search_text"`);
+      expect(searchQuery.query).toContain("* 0.2");
+      expect(
+        await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
+      ).toContain("generated_text_places_search_trgm");
+    });
+
+    it("rejects invalid limits, cursors, contains text and weights", async () => {
+      await seedPlace({ id: "p_a" });
+      const text = (t: typeof places) => t.name;
+
+      await expect(
+        placesRepository.search({ query: "hamburg", text, mode: "contains", limit: 0 }),
+      ).rejects.toThrow(RangeError);
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          text,
+          mode: "contains",
+          limit: 5,
+          cursor: "not-a-token",
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          text: "not an expression" as unknown as SearchText<typeof places>,
+          mode: "contains",
+          limit: 5,
+        }),
+      ).rejects.toThrow(TypeError);
+
+      for (const weights of ["name", () => "name", { E: [places.name] }, {}, { A: places.name }]) {
+        await expect(
+          placesRepository.search({
+            query: "hamburg",
+            text,
+            weights: weights as unknown as SearchWeights<typeof places>,
+            mode: "contains",
+            limit: 5,
+          }),
+        ).rejects.toThrow(TypeError);
+      }
+
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          text,
+          weights: [
+            places.name,
+            places.reference,
+            places.formattedAddress,
+            places.description,
+            places.name,
+          ],
+          mode: "contains",
+          limit: 5,
+        }),
+      ).rejects.toThrow(RangeError);
+
+      const idCursor = encodeCursor([{ key: "id", direction: "asc" }], ["p_a"]);
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          text,
+          mode: "contains",
+          limit: 5,
+          cursor: idCursor,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          text,
+          mode: "unknown" as "contains",
+          limit: 5,
+        }),
+      ).rejects.toThrow('unknown search mode "unknown"');
+    });
+  });
+
+  describe("fuzzy mode", () => {
+    it("matches case-insensitive substrings while prefix search stays unchanged", async () => {
+      const baustoff = await seedPlace({ id: "p_baustoff", name: "Baustoffunion Hamburg" });
+      await seedPlace({ id: "p_other", name: "Berlin Port" });
+
+      const prefix = await placesRepository.search({ query: "union", vector, limit: 10 });
+      expect(prefix.items).toEqual([]);
+
+      for (const query of ["union", "UNION", "UnIoN", "stoffunion", "unio"]) {
+        const page = await placesRepository.search({
+          query,
+          text: (t) => t.name,
+          mode: "fuzzy",
+          limit: 10,
+        });
+        expect(page.items).toEqual([baustoff]);
+      }
+    });
+
+    it("scores literal substring matches fully and breaks ties by id", async () => {
+      await seedPlace({ id: "p_exact", name: "union" });
+      await seedPlace({ id: "p_b", name: "Baustoffunion" });
+      await seedPlace({ id: "p_a", name: "Baustoffunion" });
+      await seedPlace({ id: "p_baustoff", name: "Baustoffunion" });
+
+      const page = await placesRepository.search({
+        query: "union",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_a", "p_b", "p_baustoff", "p_exact"]);
+    });
+
+    it("ranks literal matches above typo matches scored by word similarity", async () => {
+      await seedPlace({ id: "p_a_typo", name: "Baustofunion" });
+      await seedPlace({ id: "p_z_literal", name: "Baustoffunion" });
+
+      const page = await placesRepository.search({
+        query: "Baustoffunion",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_z_literal", "p_a_typo"]);
+    });
+
+    it("averages literal and typo token scores", async () => {
+      await seedPlace({ id: "p_a_typo", name: "Baustofunion Hamburg" });
+      await seedPlace({ id: "p_z_literal", name: "Baustoffunion Hamburg" });
+
+      const page = await placesRepository.search({
+        query: "baustoffunion hamburg",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_z_literal", "p_a_typo"]);
+    });
+
+    it("ranks fields by implicit buildSearchText weights", async () => {
+      await seedPlace({ id: "p_desc", name: "Other", description: "Hamburg" });
+      await seedPlace({ id: "p_addr", name: "Other", formattedAddress: "Hamburg" });
+      await seedPlace({ id: "p_name", name: "Hamburg" });
+
+      const page = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_name", "p_addr", "p_desc"]);
+    });
+
+    it("ranks fields by explicit buildSearchText and request weights", async () => {
+      await seedPlace({ id: "p_a_name", name: "Hamburg" });
+      await seedPlace({ id: "p_z_desc", name: "Other", description: "Hamburg" });
+
+      const byDescription = await placesRepository.search({
+        query: "hamburg",
+        text: (t) => buildSearchText({ A: [t.description], C: [t.name] }),
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(byDescription.items)).toEqual(["p_z_desc", "p_a_name"]);
+
+      const byRequestWeights = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        weights: (t) => ({ A: [t.description], B: [t.name] }),
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(byRequestWeights.items)).toEqual(["p_z_desc", "p_a_name"]);
+    });
+
+    it("ranks all four implicit weights above one another", async () => {
+      await seedPlace({ id: "p_a", name: "Other", description: "target" });
+      await seedPlace({ id: "p_b", name: "Other", formattedAddress: "target" });
+      await seedPlace({ id: "p_c", name: "Other", reference: "target" });
+      await seedPlace({ id: "p_d", name: "target" });
+      const fourFieldText = (t: typeof places) =>
+        buildSearchText([t.name, t.reference, t.formattedAddress, t.description]);
+
+      const page = await placesRepository.search({
+        query: "target",
+        text: fourFieldText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_d", "p_c", "p_b", "p_a"]);
+    });
+
+    it("ranks fields grouped under the same weight equally", async () => {
+      await seedPlace({ id: "p_name", name: "target" });
+      await seedPlace({ id: "p_ref", name: "Other", reference: "target" });
+      await seedPlace({ id: "p_a_desc", name: "Other", description: "target" });
+
+      const page = await placesRepository.search({
+        query: "target",
+        text: (t) => buildSearchText({ A: [t.name, t.reference], C: [t.description] }),
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_name", "p_ref", "p_a_desc"]);
+    });
+
+    it("ranks typo matches by field weight", async () => {
+      await seedPlace({ id: "p_a_desc", name: "Other", description: "Baustoffunion" });
+      await seedPlace({ id: "p_z_name", name: "Baustoffunion" });
+
+      const page = await placesRepository.search({
+        query: "Baustofunion",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_z_name", "p_a_desc"]);
+    });
+
+    it("scores literal matches per field while weights still order fields", async () => {
+      await seedPlace({ id: "p_a_desc", name: "Other", description: "Baustoffunion" });
+      await seedPlace({ id: "p_z_name", name: "Baustofunion" });
+
+      const page = await placesRepository.search({
+        query: "Baustoffunion",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_z_name", "p_a_desc"]);
+    });
+
+    it("ranks multi-token matches across weighted fields", async () => {
+      await seedPlace({ id: "p_low", name: "Other", description: "Hamburg Depot" });
+      await seedPlace({ id: "p_split", name: "Hamburg", description: "Depot" });
+      await seedPlace({ id: "p_high", name: "Hamburg Depot" });
+
+      const page = await placesRepository.search({
+        query: "hamburg depot",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_high", "p_split", "p_low"]);
+    });
+
+    it("uses request weights to rank only and does not restrict which fields match", async () => {
+      await seedPlace({ id: "p_a", name: "Hamburg" });
+      await seedPlace({ id: "p_b", name: "Other", description: "Hamburg" });
+
+      const page = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        weights: (t) => ({ D: [t.description] }),
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_b", "p_a"]);
+    });
+
+    it("ranks matches in more weighted fields higher", async () => {
+      await seedPlace({ id: "p_a_name", name: "Hamburg" });
+      await seedPlace({ id: "p_z_both", name: "Hamburg", description: "Hamburg" });
+
+      const page = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_z_both", "p_a_name"]);
+    });
+
+    it("matches on the text target only, even when weights name other fields", async () => {
+      await seedPlace({ id: "p_ref", name: "Other", reference: "Hamburg" });
+
+      const page = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        weights: (t) => ({ A: [t.reference] }),
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([]);
+    });
+
+    it("accepts static weights and SQL expression weight fields", async () => {
+      await seedPlace({ id: "p_a", name: "Hamburg" });
+      await seedPlace({ id: "p_b", name: "Other", description: "Hamburg" });
+
+      const staticWeights = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        weights: { A: [places.description], B: [places.name] },
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(staticWeights.items)).toEqual(["p_b", "p_a"]);
+
+      const arrayWeights = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        weights: [places.description, places.name],
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(arrayWeights.items)).toEqual(["p_b", "p_a"]);
+
+      const expressionWeights = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        weights: (t) => ({ A: [sql`lower(${t.description})`] }),
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(expressionWeights.items)).toEqual(["p_b", "p_a"]);
+    });
+
+    it("matches every fuzzy token and accepts SQL, column and builder text expressions", async () => {
+      const combined = await seedPlace({
+        id: "p_combined",
+        name: "Baustoffunion",
+        description: "Hamburg Depot",
+      });
+      await seedPlace({ id: "p_partial", name: "Baustoffunion", description: "Berlin Port" });
+      await seedPlace({ id: "p_empty", name: "Other", description: null });
+      const combinedText = (t: typeof places) => buildSearchText([t.name, t.description]);
+
+      const both = await placesRepository.search({
+        query: "union depot",
+        text: combinedText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(both.items).toEqual([combined]);
+
+      const missing = await placesRepository.search({
+        query: "union münchen",
+        text: combinedText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(missing.items).toEqual([]);
+
+      const byColumn = await placesRepository.search({
+        query: "depot",
+        text: places.description,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(byColumn.items).toEqual([combined]);
+
+      const byCallback = await placesRepository.search({
+        query: "union",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(byCallback.items)).toEqual(["p_combined", "p_partial"]);
+    });
+
+    it("matches custom SQL text targets with plain and weighted ranking", async () => {
+      await seedPlace({ id: "p_a", name: "Hamburg" });
+      await seedPlace({ id: "p_b", name: "Other", description: "Hamburg" });
+      const custom = (t: typeof places) =>
+        sql`lower(${t.name} || ' ' || coalesce(${t.description}, ''))`;
+
+      const plain = await placesRepository.search({
+        query: "hamburg",
+        text: custom,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(plain.items)).toEqual(["p_a", "p_b"]);
+
+      const weighted = await placesRepository.search({
+        query: "hamburg",
+        text: custom,
+        weights: (t) => ({ A: [t.description], C: [t.name] }),
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(weighted.items)).toEqual(["p_b", "p_a"]);
+    });
+
+    it("matches fuzzy tokens with pg_trgm word similarity", async () => {
+      const baustoff = await seedPlace({ id: "p_baustoff", name: "Baustoffunion Hamburg" });
+      await seedPlace({ id: "p_other", name: "Hamburg Depot" });
+
+      const page = await placesRepository.search({
+        query: "Baustofunion",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([baustoff]);
+    });
+
+    it("matches every typo-tolerant token with AND semantics", async () => {
+      const baustoff = await seedPlace({ id: "p_baustoff", name: "Baustoffunion Hamburg" });
+      await seedPlace({ id: "p_berlin", name: "Baustoffunion Berlin" });
+
+      const page = await placesRepository.search({
+        query: "Baustofunion Hambur",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([baustoff]);
+    });
+
+    it("ignores tokens shorter than three characters", async () => {
+      await seedPlace({ id: "p_baustoff", name: "Baustoffunion Hamburg" });
+      await seedPlace({ id: "p_depot", name: "Hamburg Depot" });
+
+      for (const query of ["un", "un de", "a b c"]) {
+        const page = await placesRepository.search({
+          query,
+          text: (t) => t.name,
+          mode: "fuzzy",
+          limit: 10,
+        });
+        expect(page.items).toEqual([]);
+      }
+
+      const mixed = await placesRepository.search({
+        query: "un depot",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(mixed.items)).toEqual(["p_depot"]);
+
+      const threeChars = await placesRepository.search({
+        query: "ham",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(threeChars.items)).toEqual(["p_baustoff", "p_depot"]);
+    });
+
+    it("matches substrings, multiple tokens, normalized case and Unicode letters", async () => {
+      const munich = await seedPlace({
+        id: "p_munich",
+        name: "München Hauptbahnhof",
+        formattedAddress: "Bäckerei Straße",
+      });
+      await seedPlace({ id: "p_other", name: "Berlin Ostbahnhof" });
+
+      const single = await placesRepository.search({
+        query: "münch",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(single.items).toEqual([munich]);
+
+      const multi = await placesRepository.search({
+        query: "MÜNCHEN HAUPT",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(multi.items).toEqual([munich]);
+
+      const address = await placesRepository.search({
+        query: "bäck",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(address.items).toEqual([munich]);
+
+      const partial = await placesRepository.search({
+        query: "hamburg depot",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(partial.items).toEqual([]);
+
+      const decomposed = await placesRepository.search({
+        query: "Mu\u0308nchen",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(decomposed.items).toEqual([munich]);
+
+      const shortOnly = await placesRepository.search({
+        query: "mü",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(shortOnly.items).toEqual([]);
+
+      const threeChars = await placesRepository.search({
+        query: "mün",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(threeChars.items).toEqual([munich]);
+    });
+
+    it("combines matching with existing repository filters", async () => {
+      const wanted = await seedPlace({
+        id: "p_wanted",
+        organizationId: "org_1",
+        name: "Baustoffunion",
+      });
+      await seedPlace({ id: "p_other", organizationId: "org_2", name: "Baustoffunion" });
+
+      const page = await placesRepository.search({
+        where: { organizationId: "org_1" },
+        query: "union",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([wanted]);
+    });
+
+    it("uses the repository's current executor inside a transaction", async () => {
+      await expect(
+        placesRepository.transaction(async (context) => {
+          const scoped = placesRepository.withContext(context);
+          await scoped.insert({
+            id: "p_tx",
+            organizationId: "org_1",
+            name: "Hamburg Transaction",
+            reference: null,
+            formattedAddress: null,
+            description: null,
+          });
+
+          const page = await scoped.search({
+            query: "hamburg",
+            text: searchText,
+            mode: "fuzzy",
+            limit: 10,
+          });
+          expect(ids(page.items)).toEqual(["p_tx"]);
+
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow("rollback");
+
+      const after = await placesRepository.search({
+        query: "hamburg",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(after.items).toEqual([]);
+    });
+
+    it("paginates tied relevance values deterministically by id ascending", async () => {
+      await seedPlace({ id: "p_c" });
+      await seedPlace({ id: "p_a" });
+      await seedPlace({ id: "p_b" });
+
+      const first = await placesRepository.search({
+        query: "hamburg depot",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 2,
+      });
+      expect(ids(first.items)).toEqual(["p_a", "p_b"]);
+      expect(first.nextCursor).toBeTypeOf("string");
+
+      const second = await placesRepository.search({
+        query: "hamburg depot",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 2,
+        cursor: first.nextCursor ?? undefined,
+      });
+      expect(ids(second.items)).toEqual(["p_c"]);
+      expect(second.nextCursor).toBeNull();
+    });
+
+    it("walks multiple pages without duplicates or gaps", async () => {
+      await seedPlace({ id: "p_1", name: "Hamburg Depot Hamburg Hamburg" });
+      await seedPlace({ id: "p_2", name: "Hamburg Depot" });
+      await seedPlace({ id: "p_3", name: "Hamburg", formattedAddress: "Depot" });
+      await seedPlace({ id: "p_4", name: "Other", description: "Hamburg Depot" });
+      await seedPlace({ id: "p_5", name: "Hamburg Depot", reference: "Depot" });
+
+      const all = await placesRepository.search({
+        query: "hamburg depot",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 100,
+      });
+      const walked: string[] = [];
+      let cursor: string | undefined;
+
+      for (let index = 0; index < 10; index++) {
+        const page = await placesRepository.search({
+          query: "hamburg depot",
+          text: searchText,
+          mode: "fuzzy",
+          limit: 2,
+          cursor,
+        });
+        walked.push(...ids(page.items));
+
+        if (page.nextCursor === null) break;
+        cursor = page.nextCursor;
+      }
+
+      expect(walked).toEqual(ids(all.items));
+      expect(new Set(walked)).toEqual(new Set(["p_1", "p_2", "p_3", "p_4", "p_5"]));
+    });
+
+    it("returns an empty page when no row matches", async () => {
+      await expect(
+        placesRepository.search({ query: "hamburg", text: searchText, mode: "fuzzy", limit: 10 }),
+      ).resolves.toEqual({ items: [], nextCursor: null });
+    });
+
+    it("returns an empty page for empty and punctuation-only queries", async () => {
+      await seedPlace();
+
+      for (const query of ["", "   ", "!!! --- ;;;", "& | ! ( ) :*", "%%%", "___", "\\"]) {
+        await expect(
+          placesRepository.search({
+            query,
+            text: searchText,
+            mode: "fuzzy",
+            limit: 5,
+          }),
+        ).resolves.toEqual({ items: [], nextCursor: null });
+      }
+    });
+
+    it("strips ILIKE wildcards from tokens", async () => {
+      await seedPlace({ id: "p_100", name: "Hamburg 100" });
+      await seedPlace({ id: "p_200", name: "Hamburg 200" });
+
+      const page = await placesRepository.search({
+        query: "100%",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_100"]);
+    });
+
+    it("treats search operators as text and keeps SQL injection as a bound value", async () => {
+      const both = await seedPlace({ id: "p_both", name: "Hamburg Depot" });
+      const hamburg = await seedPlace({ id: "p_hamburg", name: "Hamburg Port" });
+      const berlin = await seedPlace({ id: "p_berlin", name: "Berlin" });
+
+      const orQuery = await placesRepository.search({
+        query: "hamburg | port",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(orQuery.items).toEqual([hamburg]);
+
+      const negated = await placesRepository.search({
+        query: "!berlin",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(negated.items).toEqual([berlin]);
+
+      const prefixed = await placesRepository.search({
+        query: "hamburg:* & depot:*",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(prefixed.items).toEqual([both]);
+
+      const injected = await placesRepository.search({
+        query: "hamburg'; drop table places; --",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(injected.items).toEqual([]);
+      await expect(placesRepository.count({})).resolves.toBe(3);
+    });
+
+    it("splits tokens on punctuation and collapses repeated tokens", async () => {
+      const both = await seedPlace({ id: "p_both", name: "Hamburg Depot" });
+      await seedPlace({ id: "p_port", name: "Hamburg Port" });
+
+      const punctuated = await placesRepository.search({
+        query: "hamburg-depot",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(punctuated.items).toEqual([both]);
+
+      const possessive = await placesRepository.search({
+        query: "Hamburg's Depot",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(possessive.items).toEqual([both]);
+
+      const repeated = await placesRepository.search({
+        query: "  hamburg   hamburg   depot  ",
+        text: searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(repeated.items).toEqual([both]);
+    });
+
+    it("matches a Drizzle-built trigram expression index and proves eligibility with EXPLAIN", async () => {
+      const captured: Array<{ query: string; params: unknown[] }> = [];
+      const loggedDb = drizzle(client, {
+        logger: {
+          logQuery(query, params) {
+            captured.push({ query, params });
+          },
+        },
+      });
+      const repository = PostgresRepository.of(loggedDb, trigramPlaces);
+      const text = (t: typeof trigramPlaces) =>
+        buildSearchText([t.name, t.formattedAddress, t.description]);
+
+      await repository.insert({
+        id: "p_baustoff",
+        organizationId: "org_1",
+        name: "Baustoffunion Hamburg",
+        reference: null,
+        formattedAddress: null,
+        description: null,
+      });
+      captured.length = 0;
+
+      const page = await repository.search({
+        query: "union",
+        text,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(page.items)).toEqual(["p_baustoff"]);
+
+      const searchQuery = captured.find(({ query }) => query.includes("word_similarity"));
+      expect(searchQuery).toBeDefined();
+      if (!searchQuery) throw new Error("expected a captured fuzzy search query");
+      expect(searchQuery.query).toContain(renderIndexExpression(text(trigramPlaces)));
+      expect(
+        await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
+      ).toContain("trigram_places_search_trgm");
+
+      captured.length = 0;
+      const weightedText = (t: typeof trigramPlaces) =>
+        buildSearchText({ A: [t.name], B: [t.formattedAddress], C: [t.description] });
+      const weightedPage = await repository.search({
+        query: "union",
+        text: weightedText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(weightedPage.items)).toEqual(["p_baustoff"]);
+
+      const weightedQuery = captured.find(({ query }) => query.includes("word_similarity"));
+      expect(weightedQuery).toBeDefined();
+      if (!weightedQuery) throw new Error("expected a captured weighted fuzzy search query");
+      expect(weightedQuery.query).toContain("* 0.4");
+      expect(
+        await explainWithSequentialScanDisabled(client, weightedQuery.query, weightedQuery.params),
+      ).toContain("trigram_places_search_trgm");
+    });
+
+    it("indexes a generated search text column and proves eligibility with EXPLAIN", async () => {
+      const captured: Array<{ query: string; params: unknown[] }> = [];
+      const loggedDb = drizzle(client, {
+        logger: {
+          logQuery(query, params) {
+            captured.push({ query, params });
+          },
+        },
+      });
+      const repository = PostgresRepository.of(loggedDb, generatedTextPlaces);
+
+      const named = await repository.insert({
+        id: "p_baustoff",
+        organizationId: "org_1",
+        name: "Baustoffunion",
+        formattedAddress: "Hamburg Depot",
+        description: null,
+      });
+      expect(named.searchText).toBe("Baustoffunion Hamburg Depot ");
+      await repository.insert({
+        id: "p_other",
+        organizationId: "org_1",
+        name: "Berlin Port",
+        formattedAddress: null,
+        description: null,
+      });
+      captured.length = 0;
+
+      const page = await repository.search({
+        query: "Baustofunion",
+        text: (t) => t.searchText,
+        mode: "fuzzy",
+        limit: 10,
+      });
+      expect(ids(page.items)).toEqual(["p_baustoff"]);
+
+      const searchQuery = captured.find(({ query }) => query.includes("word_similarity"));
+      expect(searchQuery).toBeDefined();
+      if (!searchQuery) throw new Error("expected a captured generated text search query");
+      expect(searchQuery.query).toContain(`"generated_text_places"."search_text"`);
+      expect(
+        await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
+      ).toContain("generated_text_places_search_trgm");
+    });
+
+    it("ranks a generated search text column with explicit weights", async () => {
+      const captured: Array<{ query: string; params: unknown[] }> = [];
+      const loggedDb = drizzle(client, {
+        logger: {
+          logQuery(query, params) {
+            captured.push({ query, params });
+          },
+        },
+      });
+      const repository = PostgresRepository.of(loggedDb, generatedTextPlaces);
+      await repository.insert({
+        id: "p_a_name",
+        organizationId: "org_1",
+        name: "Baustoffunion",
+        formattedAddress: null,
+        description: null,
+      });
+      await repository.insert({
+        id: "p_z_desc",
+        organizationId: "org_1",
+        name: "Other",
+        formattedAddress: null,
+        description: "Baustoffunion",
+      });
+      captured.length = 0;
+
+      const page = await repository.search({
+        query: "baustoffunion",
+        text: (t) => t.searchText,
+        weights: (t) => ({ A: [t.description], C: [t.name] }),
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_z_desc", "p_a_name"]);
+
+      const searchQuery = captured.find(({ query }) => query.includes("word_similarity"));
+      expect(searchQuery).toBeDefined();
+      if (!searchQuery) throw new Error("expected a captured weighted generated text query");
+      expect(searchQuery.query).toContain("* 0.2");
+      expect(
+        await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
+      ).toContain("generated_text_places_search_trgm");
+    });
+
+    it("rejects invalid limits, malformed cursors, incompatible orders and bad relevance and invalid fuzzy text", async () => {
+      await seedPlace({ id: "p_a" });
+      await seedPlace({ id: "p_b" });
+      const text = (t: typeof places) => t.name;
+
+      await expect(
+        placesRepository.search({ query: "union", text, mode: "fuzzy", limit: 0 }),
+      ).rejects.toThrow(RangeError);
+      await expect(
+        placesRepository.search({
+          query: "union",
+          text,
+          mode: "fuzzy",
+          limit: 5,
+          cursor: "not-a-token",
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+
+      const idCursor = encodeCursor([{ key: "id", direction: "asc" }], ["p_a"]);
+      await expect(
+        placesRepository.search({
+          query: "union",
+          text,
+          mode: "fuzzy",
+          limit: 5,
+          cursor: idCursor,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+
+      const regular = await placesRepository.paginate({ limit: 1 });
+      await expect(
+        placesRepository.search({
+          query: "union",
+          text,
+          mode: "fuzzy",
+          limit: 1,
+          cursor: regular.nextCursor ?? undefined,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+
+      for (const relevance of [null, "0.5", true, { $date: 1 }]) {
+        const cursor = token({
+          o: [
+            ["$search.relevance", "desc"],
+            ["id", "asc"],
+          ],
+          v: [relevance, "p_a"],
+        });
+
+        await expect(
+          placesRepository.search({ query: "union", text, mode: "fuzzy", limit: 5, cursor }),
+        ).rejects.toThrow(SpindlePaginationError);
+      }
+
+      await expect(
+        placesRepository.search({
+          query: "union",
+          text: "not an expression" as unknown as SearchText<typeof places>,
+          mode: "fuzzy",
+          limit: 5,
+        }),
+      ).rejects.toThrow(TypeError);
+
+      for (const weights of ["name", () => "name", { E: [places.name] }, {}, { A: places.name }]) {
+        await expect(
+          placesRepository.search({
+            query: "union",
+            text,
+            weights: weights as unknown as SearchWeights<typeof places>,
+            mode: "fuzzy",
+            limit: 5,
+          }),
+        ).rejects.toThrow(TypeError);
+      }
+
+      await expect(
+        placesRepository.search({
+          query: "union",
+          text,
+          weights: [
+            places.name,
+            places.reference,
+            places.formattedAddress,
+            places.description,
+            places.name,
+          ],
+          mode: "fuzzy",
+          limit: 5,
+        }),
+      ).rejects.toThrow(RangeError);
+
+      await expect(
+        placesRepository.search({
+          query: "union",
+          text,
+          mode: "unknown" as "fuzzy",
+          limit: 5,
+        }),
+      ).rejects.toThrow(TypeError);
+    });
+
+    it("preserves entity fields named rank and relevance", async () => {
+      await rankedRepository.insert({
+        id: "r_1",
+        name: "Hamburg Depot",
+        rank: 7,
+        relevance: 3,
+      });
+      await rankedRepository.insert({
+        id: "r_2",
+        name: "Hamburg Depot",
+        rank: 2,
+        relevance: 9,
+      });
+
+      const page = await rankedRepository.search({
+        query: "hamburg",
+        text: (t) => t.name,
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(page.items).toEqual([
+        { id: "r_1", name: "Hamburg Depot", rank: 7, relevance: 3 },
+        { id: "r_2", name: "Hamburg Depot", rank: 2, relevance: 9 },
+      ]);
+    });
   });
 });

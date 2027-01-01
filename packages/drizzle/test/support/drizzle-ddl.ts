@@ -54,7 +54,7 @@ export function createIndexSql(table: PgTable, indexName: string): string {
   }
 
   const columns = indexConfig.columns.map((column) => {
-    if (is(column, SQL)) return `(${renderIndexExpression(column)})`;
+    if (is(column, SQL)) return renderIndexExpression(column);
 
     const name = column && "name" in column ? column.name : undefined;
     if (typeof name !== "string" || name.length === 0) {
