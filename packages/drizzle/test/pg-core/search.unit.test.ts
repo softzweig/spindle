@@ -1,6 +1,7 @@
 import {
   decodeCursor,
   encodeCursor,
+  type OrderBy,
   SpindlePaginationError,
 } from "@softzweig/spindle-core/repository";
 import { is, SQL, sql } from "drizzle-orm";
@@ -398,6 +399,110 @@ describe("PostgresRepository.search", () => {
     expect(queries[0]?.params).toContain(4);
   });
 
+  it("keeps relevance first and breaks ties by the requested orderBy", async () => {
+    const first = place({ id: "p_1" });
+    const second = place({ id: "p_2" });
+    const { repository, queries } = createRepository(() => [
+      placeRow(first, 0.9),
+      placeRow(second, 0.4),
+    ]);
+
+    const page = await repository.search({
+      query: "hamburg depot",
+      vector,
+      orderBy: { name: "desc" },
+      limit: 1,
+    });
+
+    expect(page.items).toEqual([first]);
+    expect(decodeCursor(page.nextCursor ?? "")).toEqual({
+      order: [
+        { key: "$search.relevance", direction: "desc" },
+        { key: "name", direction: "desc" },
+        { key: "id", direction: "desc" },
+      ],
+      values: [0.9, "Hamburg Depot", "p_1"],
+    });
+
+    const text = queries[0]?.sql ?? "";
+    expect(text).toMatch(
+      /order by "\$spindle\.search\.relevance" desc, "places"\."name" desc, "places"\."id" desc/,
+    );
+  });
+
+  it("applies every orderBy key in order and carries them in the cursor", async () => {
+    const first = place({ id: "p_1" });
+    const second = place({ id: "p_2" });
+    const { repository, queries } = createRepository(() => [
+      placeRow(first, 0.9),
+      placeRow(second, 0.4),
+    ]);
+
+    const page = await repository.search({
+      query: "hamburg depot",
+      vector,
+      orderBy: { organizationId: "asc", name: "desc" },
+      limit: 1,
+    });
+
+    expect(decodeCursor(page.nextCursor ?? "")).toEqual({
+      order: [
+        { key: "$search.relevance", direction: "desc" },
+        { key: "organizationId", direction: "asc" },
+        { key: "name", direction: "desc" },
+        { key: "id", direction: "desc" },
+      ],
+      values: [0.9, "org_1", "Hamburg Depot", "p_1"],
+    });
+
+    const text = queries[0]?.sql ?? "";
+    expect(text).toMatch(
+      /order by "\$spindle\.search\.relevance" desc, "places"\."organization_id" asc, "places"\."name" desc, "places"\."id" desc/,
+    );
+  });
+
+  it("continues after the orderBy keys when relevance ties", async () => {
+    const { repository, queries } = createRepository();
+    const cursor = encodeCursor(
+      [
+        { key: "$search.relevance", direction: "desc" },
+        { key: "name", direction: "desc" },
+        { key: "id", direction: "desc" },
+      ],
+      [0.62, "Hamburg Depot", "p_1"],
+    );
+
+    await repository.search({
+      query: "hamburg depot",
+      vector,
+      orderBy: { name: "desc" },
+      limit: 3,
+      cursor,
+    });
+
+    const text = queries[0]?.sql ?? "";
+    expect(text).toContain(`"places"."name" < $`);
+    expect(text).toContain(`"places"."id" < $`);
+    expect(queries[0]?.params).toEqual(expect.arrayContaining([0.62, "Hamburg Depot", "p_1", 4]));
+  });
+
+  it("rejects a reserved search key and a columnless orderBy before querying", async () => {
+    const { repository, queries } = createRepository();
+
+    for (const orderBy of [{ "$search.relevance": "asc" }, { missing: "asc" }]) {
+      await expect(
+        repository.search({
+          query: "hamburg",
+          vector,
+          orderBy: orderBy as unknown as OrderBy<Place>,
+          limit: 5,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+    }
+
+    expect(queries).toEqual([]);
+  });
+
   it("returns an empty page without querying when there are no search tokens", async () => {
     for (const query of ["", "   ", " ,.;!? --", "💥"]) {
       const { repository, queries } = createRepository();
@@ -599,27 +704,27 @@ describe("PostgresRepository.search", () => {
     expect(queries).toEqual([]);
   });
 
-  it("rejects malformed cursor ids before querying", async () => {
+  it("rejects null and malformed order values in search cursors before querying", async () => {
     const { repository, queries } = createRepository();
-    const token = (id: unknown) =>
+    const token = (value: unknown) =>
       Buffer.from(
         JSON.stringify({
           o: [
             ["$search.relevance", "desc"],
             ["id", "asc"],
           ],
-          v: [0.6, id],
+          v: [0.6, value],
         }),
         "utf8",
       ).toString("base64url");
 
-    for (const id of [null, true, {}, []]) {
+    for (const value of [null, {}, []]) {
       await expect(
         repository.search({
           query: "hamburg",
           vector,
           limit: 5,
-          cursor: token(id),
+          cursor: token(value),
         }),
       ).rejects.toThrow(SpindlePaginationError);
     }

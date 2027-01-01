@@ -1,6 +1,10 @@
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
-import { encodeCursor, SpindlePaginationError } from "@softzweig/spindle-core/repository";
+import {
+  encodeCursor,
+  type OrderBy,
+  SpindlePaginationError,
+} from "@softzweig/spindle-core/repository";
 import { type SQL, sql } from "drizzle-orm";
 import { customType, integer, pgTable, text } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pglite";
@@ -417,6 +421,63 @@ describe("pg-core ranked search", () => {
       expect(second.nextCursor).toBeNull();
     });
 
+    it("keeps relevance first and breaks ties by the requested orderBy", async () => {
+      const high = await seedPlace({ id: "p_high", name: "A Hamburg" });
+      const zeta = await seedPlace({ id: "p_z", name: "Zeta", description: "Hamburg" });
+      const beta = await seedPlace({ id: "p_b", name: "Beta", description: "Hamburg" });
+
+      const byName = await placesRepository.search({
+        query: "hamburg",
+        vector,
+        orderBy: { name: "desc" },
+        limit: 10,
+      });
+      expect(byName.items).toEqual([high, zeta, beta]);
+
+      const byId = await placesRepository.search({
+        query: "hamburg",
+        vector,
+        limit: 10,
+      });
+      expect(byId.items).toEqual([high, beta, zeta]);
+    });
+
+    it("walks pages ordered by relevance and the requested orderBy", async () => {
+      await seedPlace({ id: "p_high", name: "A Hamburg" });
+      await seedPlace({ id: "p_z", name: "Zeta", description: "Hamburg" });
+      await seedPlace({ id: "p_b", name: "Beta", description: "Hamburg" });
+
+      const first = await placesRepository.search({
+        query: "hamburg",
+        vector,
+        orderBy: { name: "desc" },
+        limit: 2,
+      });
+      expect(ids(first.items)).toEqual(["p_high", "p_z"]);
+      expect(first.nextCursor).toBeTypeOf("string");
+
+      const second = await placesRepository.search({
+        query: "hamburg",
+        vector,
+        orderBy: { name: "desc" },
+        limit: 2,
+        cursor: first.nextCursor ?? undefined,
+      });
+      expect(ids(second.items)).toEqual(["p_b"]);
+      expect(second.nextCursor).toBeNull();
+    });
+
+    it("uses the repository's default order to break relevance ties", async () => {
+      const byName = PostgresRepository.of(db, places, { orderBy: { name: "desc" } });
+      const high = await seedPlace({ id: "p_high", name: "A Hamburg" });
+      const zeta = await seedPlace({ id: "p_z", name: "Zeta", description: "Hamburg" });
+      const beta = await seedPlace({ id: "p_b", name: "Beta", description: "Hamburg" });
+
+      const page = await byName.search({ query: "hamburg", vector, limit: 10 });
+
+      expect(page.items).toEqual([high, zeta, beta]);
+    });
+
     it("walks multiple pages without duplicates or gaps", async () => {
       await seedPlace({ id: "p_1", name: "Hamburg Depot Hamburg Hamburg" });
       await seedPlace({ id: "p_2", name: "Hamburg Depot" });
@@ -494,6 +555,30 @@ describe("pg-core ranked search", () => {
         placesRepository.paginate({
           limit: 1,
           cursor: search.nextCursor ?? undefined,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+
+      const ordered = await placesRepository.search({
+        query: "hamburg",
+        vector,
+        orderBy: { name: "desc" },
+        limit: 1,
+      });
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          vector,
+          limit: 1,
+          cursor: ordered.nextCursor ?? undefined,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
+
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          vector,
+          orderBy: { "$search.relevance": "asc" } as unknown as OrderBy<PlaceRow>,
+          limit: 5,
         }),
       ).rejects.toThrow(SpindlePaginationError);
 
@@ -1186,6 +1271,22 @@ describe("pg-core ranked search", () => {
       });
       expect(ids(second.items)).toEqual(["p_c"]);
       expect(second.nextCursor).toBeNull();
+    });
+
+    it("breaks equal relevance ties by the requested orderBy", async () => {
+      await seedPlace({ id: "p_1", name: "Hamburg Z" });
+      await seedPlace({ id: "p_2", name: "Hamburg A" });
+      await seedPlace({ id: "p_3", name: "Hamburg M" });
+
+      const page = await placesRepository.search({
+        query: "hamburg",
+        text: (t) => t.name,
+        orderBy: { name: "desc" },
+        mode: "contains",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_1", "p_3", "p_2"]);
     });
 
     it("walks weighted contains pages without duplicates or gaps", async () => {
@@ -1923,6 +2024,22 @@ describe("pg-core ranked search", () => {
       });
       expect(ids(second.items)).toEqual(["p_c"]);
       expect(second.nextCursor).toBeNull();
+    });
+
+    it("breaks equal relevance ties by the requested orderBy", async () => {
+      await seedPlace({ id: "p_1", name: "Hamburg Z" });
+      await seedPlace({ id: "p_2", name: "Hamburg A" });
+      await seedPlace({ id: "p_3", name: "Hamburg M" });
+
+      const page = await placesRepository.search({
+        query: "hamburg",
+        text: (t) => t.name,
+        orderBy: { name: "desc" },
+        mode: "fuzzy",
+        limit: 10,
+      });
+
+      expect(ids(page.items)).toEqual(["p_1", "p_3", "p_2"]);
     });
 
     it("walks multiple pages without duplicates or gaps", async () => {
