@@ -136,14 +136,14 @@ interchangeable: the same call returns the same result, transactions included.
 matches with the same opaque cursor format as `paginate`:
 
 ```ts
-import { PostgresRepository, buildSearchVector } from "@softzweig/spindle-drizzle/pg-core";
+import { PostgresRepository, buildSearchSubject } from "@softzweig/spindle-drizzle/pg-core";
 
 const locations = PostgresRepository.of(db, locationsTable);
 
 const page = await locations.search({
   where: { organizationId },
   query: "hamburg depot",
-  vector: (t) => buildSearchVector([t.name, t.formattedAddress]),
+  subject: (t) => buildSearchSubject([t.name, t.formattedAddress]),
   limit: 25,
   cursor,
 });
@@ -174,49 +174,54 @@ see [Fuzzy matching](#fuzzy-matching) and the
 [performance notes](#performance-and-when-to-use-contains-and-fuzzy-search) before pointing
 either text mode at long content.
 
-`buildSearchVector` is optional. `vector` may return any Drizzle `SQL` expression or an
-existing `tsvector` column, and the repository runs the search on its current database handle
-so it participates in `transaction`.
+`buildSearchSubject` is optional: `subject` accepts a subject, any Drizzle `SQL` expression
+or an existing `tsvector` or text column, and the repository runs the search on its current
+database handle so it participates in `transaction`.
 
-### Search vectors
+### Search subjects
 
-`buildSearchVector` builds a weighted `tsvector` expression. Implicit weighting assigns A
-through D by position, for up to four fields:
+`buildSearchSubject` builds one search subject from weighted fields: the common input for
+every search mode and for matching GIN indexes. A subject exposes two expressions, each built
+lazily on first use and memoized: `vector()` for prefix search and `text()` for contains and
+fuzzy search. Implicit weighting assigns A through D by position, for up to four fields:
 
 ```ts
-buildSearchVector([locations.name, locations.formattedAddress, locations.description]);
+buildSearchSubject([locations.name, locations.formattedAddress, locations.description]);
 ```
 
 Explicit weighting groups fields under the weight they receive:
 
 ```ts
-buildSearchVector({
+buildSearchSubject({
   A: [locations.name, locations.reference],
   B: [locations.formattedAddress],
   C: [locations.description],
 });
 ```
 
+For callers that need a single expression, `buildSearchVector(fields, options)` and
+`buildSearchText(fields)` remain as helpers returning `subject.vector()` and `subject.text()`.
 Nullable fields are coalesced to an empty string. The text search configuration defaults to
-`simple` and can be overridden for both the builder and `search`:
+`simple`; a subject carries it for both its vector expression and prefix queries:
 
 ```ts
 const page = await locations.search({
   query: "hamburg depot",
-  config: "english",
-  vector: (t, config) => buildSearchVector([t.name, t.formattedAddress], { config }),
+  subject: buildSearchSubject([locations.name, locations.formattedAddress], {
+    config: "english",
+  }),
   limit: 25,
 });
 ```
 
 The vector expression embeds the configuration as a constant with no bind parameters, and
-column fields are referenced by their bare column name. The same builder call can therefore
-be used directly in a Drizzle GIN expression index definition and is recognized by a `search`
-using the same vector and configuration:
+column fields are referenced by their bare column name. The same subject can therefore be
+used directly in a Drizzle GIN expression index definition and is recognized by a `search`
+using it:
 
 ```ts
 import { pgTable, text } from "drizzle-orm/pg-core";
-import { buildSearchVector, searchVectorIndex } from "@softzweig/spindle-drizzle/pg-core";
+import { buildSearchSubject, searchVectorIndex } from "@softzweig/spindle-drizzle/pg-core";
 
 const locations = pgTable(
   "locations",
@@ -229,7 +234,7 @@ const locations = pgTable(
   (t) => [
     searchVectorIndex(
       "locations_search_idx",
-      buildSearchVector([t.name, t.formattedAddress, t.description]),
+      buildSearchSubject([t.name, t.formattedAddress, t.description]),
     ),
   ],
 );
@@ -242,7 +247,7 @@ keeps it in sync on every write:
 ```ts
 import { type SQL, sql } from "drizzle-orm";
 import { customType, pgTable, text } from "drizzle-orm/pg-core";
-import { buildSearchVector, searchVectorIndex } from "@softzweig/spindle-drizzle/pg-core";
+import { buildSearchSubject, searchVectorIndex } from "@softzweig/spindle-drizzle/pg-core";
 
 const tsvector = customType<{ data: string; driverData: string }>({
   dataType: () => "tsvector",
@@ -257,7 +262,11 @@ const locations = pgTable(
     description: text("description"),
     searchVector: tsvector("search_vector").generatedAlwaysAs(
       (): SQL =>
-        buildSearchVector([locations.name, locations.formattedAddress, locations.description]),
+        buildSearchSubject([
+          locations.name,
+          locations.formattedAddress,
+          locations.description,
+        ]).vector(),
     ),
   },
   (t) => [searchVectorIndex("locations_search_idx", sql`(${t.searchVector})`)],
@@ -265,35 +274,98 @@ const locations = pgTable(
 
 const page = await locationsRepository.search({
   query: "hamburg depot",
-  vector: (t) => t.searchVector,
+  subject: (t) => t.searchVector,
   limit: 25,
 });
 ```
+
+The index helpers accept a subject or a raw column or SQL expression: `searchVectorIndex`
+uses the subject's `vector()` expression and `searchTextIndex` its `text()` expression.
+
+### Reusing one subject for indexes and search
+
+When the same fields define a GIN index and answer `search` requests, declare them once with
+`createSearchSubject`. The table module imports the factory to build its index expressions,
+and the repository passes it as `subject`:
+
+```ts
+import { createSearchSubject } from "@softzweig/spindle-drizzle/pg-core";
+
+export const locationSearch = createSearchSubject<"name" | "formattedAddress" | "description">(
+  (t) => ({
+    A: [t.name],
+    B: [t.formattedAddress],
+    C: [t.description],
+  }),
+);
+```
+
+The type argument names the columns the factory reads: the column key union above, a
+`SearchColumns<...>` map type, or a hoisted columns constant
+(`createSearchSubject<typeof locationColumns>`). It cannot be the table type: the table
+module depends on the factory for its index definitions, so a type argument derived from the
+table is circular, and at index time only the columns exist.
+
+```ts
+import { pgTable, text } from "drizzle-orm/pg-core";
+import { searchTextIndex, searchVectorIndex } from "@softzweig/spindle-drizzle/pg-core";
+import { locationSearch } from "./search.js";
+
+export const locations = pgTable(
+  "locations",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    formattedAddress: text("formatted_address"),
+    description: text("description"),
+  },
+  (t) => [
+    searchVectorIndex("locations_search_idx", locationSearch(t)),
+    searchTextIndex("locations_search_trgm_idx", locationSearch(t)),
+  ],
+);
+```
+
+```ts
+const page = await locationsRepository.search({
+  query: "hamburg depot",
+  subject: locationSearch,
+  limit: 25,
+});
+```
+
+Index declarations call the factory with the columns only, so their subjects use the default
+`simple` configuration. A request with a custom `config` passes it through to the factory;
+declare the index with the same configuration, `locationSearch(t, "english")`, so the
+expressions match. `createSearchSubject` returns a `SearchSubjectFactory`, which is the
+callback type the index helpers and `search` accept; `SearchColumns` names the columns a
+factory reads, and building a factory by hand with `buildSearchSubject` and
+`SearchSubjectFactory` remains possible.
 
 ### Contains matching
 
 Contains matching returns rows whose text contains every query token as a case-insensitive
 substring. Unlike prefix search it matches anywhere inside a word, so `"depot 42"` finds
 `"Hauptdepot 42"`, and tokens shorter than three characters such as `"42"` are matched
-instead of dropped. It is opt-in per request: pass `mode: "contains"` and a `text` target
-instead of `vector`:
+instead of dropped. It is opt-in per request: pass `mode: "contains"` and a `subject`:
 
 ```ts
-import { PostgresRepository, buildSearchText } from "@softzweig/spindle-drizzle/pg-core";
+import { PostgresRepository, buildSearchSubject } from "@softzweig/spindle-drizzle/pg-core";
 
 const locations = PostgresRepository.of(db, locationsTable);
 
 const page = await locations.search({
   where: { organizationId },
   query: "depot 42",
-  text: (t) => buildSearchText([t.name, t.formattedAddress]),
+  subject: (t) => buildSearchSubject([t.name, t.formattedAddress]),
   mode: "contains",
   limit: 25,
   cursor,
 });
 ```
 
-`where`, `limit`, `cursor` and the returned page work as they do for prefix search.
+`where`, `limit`, `cursor` and the returned page work as they do for prefix search; a
+`SearchSubject` carries the fields contains and fuzzy rank by, so `weights` is optional.
 
 #### How contains matching works
 
@@ -306,21 +378,21 @@ empty or punctuation-only query returns an empty page without querying.
 
 Contains matching needs no `pg_trgm` functions; the extension is only required for the
 trigram GIN index that accelerates substring checks. The same `searchTextIndex` index over
-the request's `text` target also serves fuzzy matching, so one index covers both modes (see
-[Indexing](#indexing)).
+the subject's `text()` expression also serves fuzzy matching, so one index covers both modes
+(see [Indexing](#indexing)).
 
 #### Contains ranking and weights
 
 Contains relevance is the average per-token weighted literal field coverage across the A to
-D fields `buildSearchText` assigns: a field that contains the token literally contributes
+D fields a `SearchSubject` carries: a field that contains the token literally contributes
 its factor (A 1.0, B 0.4, C 0.2, D 0.1), fields without the token contribute nothing, and
 scores are normalized by the sum of the factors so a match in every field scores 1. Pass
-`weights` to rank across the original columns when `text` is a column or custom expression;
-it overrides the weights a `buildSearchText` target carries. Weights rank matches without
+`weights` to rank across the original columns when `subject` is a column or custom
+expression; it overrides the weights a subject carries. Weights rank matches without
 restricting which fields match. Without weighted fields every match scores 1, so only
-`orderBy` and the `id` tie-breaker order the matches. The `buildSearchText` and `weights`
-examples under [Text targets and custom weights](#text-targets-and-custom-weights) apply to
-contains and fuzzy requests alike.
+`orderBy` and the `id` tie-breaker order the matches. The subject and `weights` examples under
+[Search targets and custom weights](#search-targets-and-custom-weights) apply to contains and
+fuzzy requests alike.
 
 ### Fuzzy matching
 
@@ -340,18 +412,17 @@ for the measurements and limits before applying it to long content.
 > a tested row count of 1M rows, but is dependent fully on the complexity of the weights and the
 > length of the content. For body search, prefer `prefix` mode.
 
-Fuzzy matching is opt-in per request: pass `mode: "fuzzy"` and a `text` target instead of
-`vector`:
+Fuzzy matching is opt-in per request: pass `mode: "fuzzy"` and a `subject`:
 
 ```ts
-import { PostgresRepository, buildSearchText } from "@softzweig/spindle-drizzle/pg-core";
+import { PostgresRepository, buildSearchSubject } from "@softzweig/spindle-drizzle/pg-core";
 
 const locations = PostgresRepository.of(db, locationsTable);
 
 const page = await locations.search({
   where: { organizationId },
   query: "union",
-  text: (t) => buildSearchText([t.name, t.formattedAddress]),
+  subject: (t) => buildSearchSubject([t.name, t.formattedAddress]),
   mode: "fuzzy",
   limit: 25,
   cursor,
@@ -394,31 +465,30 @@ higher-weighted field. Paging works like prefix search: the response returns a `
 with the same cursor format and validation, and callers reset it when `query`, `where`, the
 weights or the order change.
 
-`buildSearchText` concatenates fields with spaces, coalescing null values to empty strings,
-and assigns them weights the same way `buildSearchVector` does. Implicit weighting gives A
+A subject's `text()` concatenates its fields with spaces, coalescing null values to empty
+strings, and the subject keeps the same weights `vector()` applies. Implicit weighting gives A
 through D by position, for up to four fields:
 
 ```ts
-const searchText = (t: typeof locationsTable) => buildSearchText([t.name, t.formattedAddress]);
+const subject = (t: typeof locationsTable) => buildSearchSubject([t.name, t.formattedAddress]);
 ```
 
 Here `name` gets weight A and `formattedAddress` weight B, so a `name` match ranks above a
-`formattedAddress` match. Pass the function as `text` in the request. Explicit weighting
+`formattedAddress` match. Pass the function as `subject` in the request. Explicit weighting
 groups fields under the weight they receive, for example a post title before its content:
 
 ```ts
-const searchText = (t: typeof postsTable) => buildSearchText({ A: [t.title], C: [t.content] });
+const subject = (t: typeof postsTable) => buildSearchSubject({ A: [t.title], C: [t.content] });
 ```
 
-### Text targets and custom weights
+### Search targets and custom weights
 
-`text` accepts a column, any Drizzle `SQL` expression, or a callback receiving the table,
-for both contains and fuzzy requests. A `buildSearchText` target carries the weighted fields
-ranking uses. A column or custom SQL expression is ranked as one text, so pass `weights` to
-rank across the original columns instead. `weights` takes an implicit or explicit field
-list, or a callback receiving the table, and overrides the weights a `buildSearchText`
-target carries. Matching and ranking are independent: `text` decides what is matched,
-`weights` decides how the fields are scored.
+`subject` accepts a `SearchSubject`, a column, any Drizzle `SQL` expression, or a callback
+receiving the table, for every mode. A subject carries the weighted fields ranking uses. A
+column or custom SQL expression is ranked as one text, so pass `weights` to rank across the
+original columns instead. `weights` takes an implicit or explicit field list, or a callback
+receiving the table, and overrides the weights a subject carries. Matching and ranking are
+independent: `subject` decides what is matched, `weights` decides how the fields are scored.
 
 For large tables, store the concatenation in a generated column, so index checks read the
 stored text instead of recomputing the expression for every candidate row. The generated
@@ -451,16 +521,16 @@ const locationsTable = pgTable(
 
 const page = await locations.search({
   query: "union",
-  text: (t) => t.searchText,
+  subject: (t) => t.searchText,
   weights: (t) => ({ A: [t.name], C: [t.description] }),
   mode: "contains",
   limit: 25,
 });
 ```
 
-Without a generated column, `buildSearchText` references columns by bare name, so the same
-callback expression works directly in a GIN expression index and as the request `text`.
-Because the expression carries its own weights, ranking needs no `weights` option:
+Without a generated column, build a subject directly: its `text()` expression references
+columns by bare name, so the same subject works in a GIN expression index and as the request
+`subject`. Because the subject carries its own weights, ranking needs no `weights` option:
 
 ```ts
 const locationsTable = pgTable(
@@ -471,25 +541,25 @@ const locationsTable = pgTable(
     formattedAddress: text("formatted_address"),
   },
   (t) => [
-    searchTextIndex("locations_search_trgm_idx", buildSearchText([t.name, t.formattedAddress])),
+    searchTextIndex("locations_search_trgm_idx", buildSearchSubject([t.name, t.formattedAddress])),
   ],
 );
 ```
 
 ### Indexing
 
-Contains and fuzzy matching share the same `searchTextIndex` GIN index over the request's
-`text` expression or column: `gin_trgm_ops` accelerates both the substring checks in contains
-mode and the word similarity check in fuzzy mode. `searchTextIndex` creates that index for a
-text expression or a text column, while `searchVectorIndex` creates a GIN index for a
-`tsvector` expression or a `sql`-wrapped tsvector column. Fuzzy matching requires the
-PostgreSQL `pg_trgm` extension; contains matching works without it, but the trigram index
-needs the extension for either mode. Spindle does not create extensions or indexes; add them
-in your migrations, for example `create extension if not exists pg_trgm`.
+Contains and fuzzy matching share the same `searchTextIndex` GIN index over the subject's
+`text()` expression or a text column: `gin_trgm_ops` accelerates both the substring checks in
+contains mode and the word similarity check in fuzzy mode. `searchTextIndex` creates that
+index for a subject, text expression or text column, while `searchVectorIndex` creates a GIN
+index for a subject, `tsvector` expression or `sql`-wrapped tsvector column. Fuzzy matching
+requires the PostgreSQL `pg_trgm` extension; contains matching works without it, but the
+trigram index needs the extension for either mode. Spindle does not create extensions or
+indexes; add them in your migrations, for example `create extension if not exists pg_trgm`.
 
 For the planner to use the trigram index, the indexed expression must match the request's
-`text`: index the generated column the request reads, or the exact expression the `text`
-callback builds. When `text` is custom SQL, build the index over that same expression.
+text expression: index the generated column the request reads, or the exact subject the
+request uses. When `subject` is custom SQL, build the index over that same expression.
 
 Ranking still reads the fields of matching rows, but a token that occurs literally is scored
 from field coverage checks without calling `word_similarity`. Weights only affect ranking,
@@ -575,17 +645,16 @@ and catching regressions; use `--json` for machine-readable lines and `--tables`
 
 ### Request reference
 
-Contains and fuzzy requests:
-
-| Field     | Required | Description                                                                                                                       |
-| --------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`    | yes      | `"contains"` for case-insensitive substring matching, or `"fuzzy"` for typo-tolerant trigram matching.                            |
-| `query`   | yes      | The user search string; tokenized and lowercased before it reaches SQL.                                                           |
-| `text`    | yes      | A column, a Drizzle `SQL` expression or a `(table) => ...` callback returning what to match.                                      |
-| `weights` | no       | Weighted fields for contains and fuzzy ranking (or a `(table) => ...` callback); overrides weights on a `buildSearchText` target. |
+| Field     | Required | Description                                                                                                                             |
+| --------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `query`   | yes      | The user search string; tokenized and lowercased before it reaches SQL.                                                                 |
+| `subject` | yes      | A `SearchSubject`, column, Drizzle `SQL` expression or `(table, config) => ...` callback; subjects answer both `vector()` and `text()`. |
+| `mode`    | no       | `"prefix"` (default) for tokenized full-text search, `"contains"` for substrings, or `"fuzzy"` for typo-tolerant trigram matching.      |
+| `config`  | no       | Text search configuration for prefix search; `simple` when omitted. A subject carries its own configuration.                            |
+| `weights` | no       | Weighted fields for contains and fuzzy ranking (or a `(table) => ...` callback); overrides the fields a subject carries.                |
 
 Requests also carry the usual page request fields: `limit` (required), and the optional
-`where` filter and `cursor`.
+`orderBy`, `where` filter and `cursor`.
 
 ## Transactions
 

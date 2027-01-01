@@ -9,10 +9,15 @@ import { customType, getTableConfig, integer, PgDialect, pgTable, text } from "d
 import { drizzle } from "drizzle-orm/pg-proxy";
 import { describe, expect, it } from "vitest";
 import {
+  buildSearchSubject,
   buildSearchText,
   buildSearchVector,
+  createSearchSubject,
   PostgresRepository,
-  type SearchText,
+  type SearchColumns,
+  SearchSubject,
+  type SearchSubjectFactory,
+  type SearchSubjectTarget,
   type SearchWeights,
   searchTextIndex,
   searchVectorIndex,
@@ -39,6 +44,11 @@ const places = pgTable("places", {
 });
 
 type Place = typeof places.$inferSelect;
+
+type PlaceColumns = SearchColumns<"name" | "description">;
+
+const placeSearch: SearchSubjectFactory<PlaceColumns> = (t, config) =>
+  buildSearchSubject({ A: [t.name], C: [t.description] }, { config });
 
 const place = (overrides: Partial<Place> = {}): Place => ({
   id: "p_1",
@@ -144,7 +154,7 @@ describe("buildSearchVector", () => {
 
   it("rejects invalid implicit and explicit inputs", () => {
     expect(() => buildSearchVector([])).toThrow(RangeError);
-    expect(() => buildSearchVector([])).toThrow("buildSearchVector requires at least one field");
+    expect(() => buildSearchVector([])).toThrow("search subject requires at least one field");
     expect(() =>
       buildSearchVector([
         places.name,
@@ -225,10 +235,10 @@ describe("buildSearchText", () => {
 
   it("rejects empty and invalid inputs", () => {
     expect(() => buildSearchText([])).toThrow(RangeError);
-    expect(() => buildSearchText([])).toThrow("buildSearchText requires at least one field");
+    expect(() => buildSearchText([])).toThrow("search subject requires at least one field");
     expect(() => buildSearchText("name" as unknown as (typeof places.name)[])).toThrow(TypeError);
     expect(() => buildSearchText("name" as unknown as (typeof places.name)[])).toThrow(
-      "buildSearchText expects an array of fields or a weighted field object",
+      "search subject expects an array of fields or a weighted field object",
     );
     expect(() => buildSearchText(["name"] as unknown as (typeof places.name)[])).toThrow(TypeError);
     expect(() =>
@@ -250,6 +260,82 @@ describe("buildSearchText", () => {
   });
 });
 
+describe("buildSearchSubject", () => {
+  it("builds vector and text expressions matching the helper functions", () => {
+    const subject = buildSearchSubject([places.name, places.formattedAddress]);
+
+    expect(subject).toBeInstanceOf(SearchSubject);
+    expect(render(subject.vector()).sql).toBe(
+      render(buildSearchVector([places.name, places.formattedAddress])).sql,
+    );
+    expect(render(subject.text()).sql).toBe(
+      render(buildSearchText([places.name, places.formattedAddress])).sql,
+    );
+    expect(subject.config).toBe("simple");
+    expect(subject.parts).toEqual([
+      { weight: "A", field: places.name },
+      { weight: "B", field: places.formattedAddress },
+    ]);
+  });
+
+  it("memoizes each expression lazily across calls", () => {
+    const subject = buildSearchSubject([places.name]);
+
+    expect(subject.vector()).toBe(subject.vector());
+    expect(subject.text()).toBe(subject.text());
+    expect(subject.vector()).not.toBe(subject.text());
+  });
+
+  it("carries a custom text search configuration for vector()", () => {
+    const subject = buildSearchSubject([places.name], { config: "english" });
+
+    expect(subject.config).toBe("english");
+    expect(render(subject.vector()).sql).toBe(
+      `setweight(to_tsvector('english', coalesce("name", '')), 'A')`,
+    );
+    expect(render(subject.text()).sql).toBe(`coalesce("name", '')`);
+  });
+});
+
+describe("createSearchSubject", () => {
+  it("builds a factory from a column key union", () => {
+    const search = createSearchSubject<"name" | "description">((t) => ({
+      A: [t.name],
+      C: [t.description],
+    }));
+    const subject = search(places);
+
+    expect(subject).toBeInstanceOf(SearchSubject);
+    expect(render(subject.vector()).sql).toBe(
+      render(buildSearchVector({ A: [places.name], C: [places.description] })).sql,
+    );
+    expect(render(subject.text()).sql).toBe(
+      render(buildSearchText({ A: [places.name], C: [places.description] })).sql,
+    );
+  });
+
+  it("builds a factory from a columns object type", () => {
+    const search = createSearchSubject<PlaceColumns>((t) => ({
+      A: [t.name],
+      C: [t.description],
+    }));
+
+    expect(search(places).parts).toEqual([
+      { weight: "A", field: places.name },
+      { weight: "C", field: places.description },
+    ]);
+  });
+
+  it("pins its own configuration and otherwise uses the supplied one", () => {
+    const defaulted = createSearchSubject<"name">((t) => [t.name]);
+    const pinned = createSearchSubject<"name">((t) => [t.name], { config: "english" });
+
+    expect(defaulted(places).config).toBe("simple");
+    expect(defaulted(places, "german").config).toBe("german");
+    expect(pinned(places, "german").config).toBe("english");
+  });
+});
+
 describe("search index helpers", () => {
   const tsvector = customType<{ data: string; driverData: string }>({
     dataType: () => "tsvector",
@@ -264,9 +350,9 @@ describe("search index helpers", () => {
       searchVector: tsvector("search_vector"),
     },
     (t) => [
-      searchTextIndex("indexed_search_trgm", buildSearchText([t.name, t.description])),
+      searchTextIndex("indexed_search_trgm", buildSearchSubject([t.name, t.description])),
       searchTextIndex("indexed_column_trgm", t.summary),
-      searchVectorIndex("indexed_search_gin", buildSearchVector([t.name, t.description])),
+      searchVectorIndex("indexed_search_gin", buildSearchSubject([t.name, t.description])),
       searchVectorIndex("indexed_wrapped_gin", sql`(${t.searchVector})`),
       searchVectorIndex("indexed_column_gin", t.searchVector),
     ],
@@ -311,10 +397,40 @@ describe("search index helpers", () => {
     expect(() => searchTextIndex("idx", "name" as unknown as SQL)).toThrow(TypeError);
     expect(() => searchVectorIndex("idx", null as unknown as SQL)).toThrow(TypeError);
   });
+
+  it("builds both index expressions from a typed column factory", () => {
+    const factoryIndexed = pgTable(
+      "factory_indexed",
+      {
+        id: text("id").primaryKey(),
+        name: text("name").notNull(),
+        description: text("description"),
+      },
+      (t) => [
+        searchTextIndex("factory_indexed_trgm", placeSearch(t)),
+        searchVectorIndex("factory_indexed_gin", placeSearch(t)),
+      ],
+    );
+    const configs = getTableConfig(factoryIndexed).indexes.map((index) => index.config);
+    const expression = (name: string) => {
+      const config = configs.find((candidate) => candidate.name === name);
+      const [column] = config?.columns ?? [];
+      if (!column || !is(column, SQL)) throw new Error("expected a SQL index expression");
+      return renderIndexExpression(column);
+    };
+
+    expect(expression("factory_indexed_trgm")).toBe(
+      `(coalesce("name", '') || ' ' || coalesce("description", '')) gin_trgm_ops`,
+    );
+    expect(expression("factory_indexed_gin")).toBe(
+      `(setweight(to_tsvector('simple', coalesce("name", '')), 'A') || ` +
+        `setweight(to_tsvector('simple', coalesce("description", '')), 'C'))`,
+    );
+  });
 });
 
 describe("PostgresRepository.search", () => {
-  const vector = (t: typeof places) => buildSearchVector([t.name, t.formattedAddress]);
+  const subject = (t: typeof places) => buildSearchSubject([t.name, t.formattedAddress]);
 
   const createRepository = (answer: () => unknown[][] = () => []) => {
     const queries: Query[] = [];
@@ -329,7 +445,7 @@ describe("PostgresRepository.search", () => {
     await repository.search({
       where: { organizationId: "org_1" },
       query: "Hamburg Depot",
-      vector,
+      subject,
       limit: 5,
     });
 
@@ -359,7 +475,7 @@ describe("PostgresRepository.search", () => {
 
     const page = await repository.search({
       query: "hamburg depot",
-      vector,
+      subject,
       limit: 1,
     });
 
@@ -385,7 +501,7 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "hamburg depot",
-      vector,
+      subject,
       limit: 3,
       cursor,
     });
@@ -409,7 +525,7 @@ describe("PostgresRepository.search", () => {
 
     const page = await repository.search({
       query: "hamburg depot",
-      vector,
+      subject,
       orderBy: { name: "desc" },
       limit: 1,
     });
@@ -440,7 +556,7 @@ describe("PostgresRepository.search", () => {
 
     const page = await repository.search({
       query: "hamburg depot",
-      vector,
+      subject,
       orderBy: { organizationId: "asc", name: "desc" },
       limit: 1,
     });
@@ -474,7 +590,7 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "hamburg depot",
-      vector,
+      subject,
       orderBy: { name: "desc" },
       limit: 3,
       cursor,
@@ -497,7 +613,7 @@ describe("PostgresRepository.search", () => {
       await expect(
         repository.search({
           query: "hamburg",
-          vector,
+          subject,
           orderBy: orderBy as unknown as OrderBy<Place>,
           limit: 5,
         }),
@@ -511,7 +627,7 @@ describe("PostgresRepository.search", () => {
     for (const query of ["", "   ", " ,.;!? --", "💥"]) {
       const { repository, queries } = createRepository();
 
-      await expect(repository.search({ query, vector, limit: 5 })).resolves.toEqual({
+      await expect(repository.search({ query, subject, limit: 5 })).resolves.toEqual({
         items: [],
         nextCursor: null,
       });
@@ -524,17 +640,17 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "  MÜNCHEN Hafenstraße  ",
-      vector,
+      subject,
       limit: 5,
     });
     await repository.search({
       query: "hamburg & depot | !berlin:*",
-      vector,
+      subject,
       limit: 5,
     });
     await repository.search({
       query: "hamburg'; drop table places; --",
-      vector,
+      subject,
       limit: 5,
     });
 
@@ -551,20 +667,64 @@ describe("PostgresRepository.search", () => {
     await repository.search({
       query: "running",
       config: "english",
-      vector: (t, config) => buildSearchVector([t.name], { config }),
+      subject: (t, config) => buildSearchSubject([t.name], { config }),
+      limit: 5,
+    });
+    await repository.search({
+      query: "running",
+      subject: buildSearchSubject([places.name], { config: "english" }),
       limit: 5,
     });
 
     expect(queries[0]?.sql).toContain(`to_tsquery('english', $`);
     expect(queries[0]?.sql).toContain(`to_tsvector('english', coalesce(`);
     expect(queries[0]?.params).toContain("running:*");
+    expect(queries[1]?.sql).toContain(`to_tsquery('english', $`);
+    expect(queries[1]?.sql).toContain(`to_tsvector('english', coalesce(`);
+    expect(queries[1]?.params).toContain("running:*");
+  });
+
+  it("accepts a column factory and forwards the request configuration", async () => {
+    const { repository, queries } = createRepository();
+
+    await repository.search({
+      query: "hamburg",
+      subject: placeSearch,
+      config: "english",
+      limit: 5,
+    });
+
+    const vector = render(
+      buildSearchVector({ A: [places.name], C: [places.description] }, { config: "english" }),
+    );
+    expect(queries[0]?.sql).toContain(vector.sql);
+    expect(queries[0]?.sql).toContain(`to_tsquery('english', $`);
+    expect(queries[0]?.params).toContain("hamburg:*");
+  });
+
+  it("accepts a factory created with createSearchSubject and forwards the configuration", async () => {
+    const nameSearch = createSearchSubject<"name">((t) => ({ A: [t.name] }));
+    const { repository, queries } = createRepository();
+
+    await repository.search({
+      query: "hamburg",
+      subject: nameSearch,
+      config: "english",
+      limit: 5,
+    });
+
+    expect(queries[0]?.sql).toContain(
+      render(buildSearchVector({ A: [places.name] }, { config: "english" })).sql,
+    );
+    expect(queries[0]?.sql).toContain(`to_tsquery('english', $`);
+    expect(queries[0]?.params).toContain("hamburg:*");
   });
 
   it("accepts custom SQL vectors and existing tsvector columns directly", async () => {
     const { repository, queries } = createRepository();
     const custom = (t: typeof places) => sql`to_tsvector('english', coalesce(${t.name}, ''))`;
 
-    await repository.search({ query: "hamburg", vector: custom, limit: 5 });
+    await repository.search({ query: "hamburg", subject: custom, limit: 5 });
 
     expect(queries[0]?.sql).toContain(`to_tsvector('english', coalesce(`);
 
@@ -581,7 +741,7 @@ describe("PostgresRepository.search", () => {
 
     await documentsRepository.search({
       query: "hamburg",
-      vector: documents.search,
+      subject: documents.search,
       limit: 5,
     });
 
@@ -607,7 +767,7 @@ describe("PostgresRepository.search", () => {
 
     const page = await repository.search({
       query: "hamburg",
-      vector: (t) => buildSearchVector([t.name]),
+      subject: (t) => buildSearchSubject([t.name]),
       limit: 1,
     });
 
@@ -632,7 +792,7 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "hamburg",
-      vector: (t) => buildSearchVector([t["$spindle.search.relevance"]]),
+      subject: (t) => buildSearchSubject([t["$spindle.search.relevance"]]),
       limit: 5,
     });
 
@@ -644,18 +804,18 @@ describe("PostgresRepository.search", () => {
   it("rejects invalid limits, malformed cursors and incompatible cursor orders", async () => {
     const { repository, queries } = createRepository();
 
-    await expect(repository.search({ query: "hamburg", vector, limit: 0 })).rejects.toThrow(
+    await expect(repository.search({ query: "hamburg", subject, limit: 0 })).rejects.toThrow(
       RangeError,
     );
     await expect(
-      repository.search({ query: "hamburg", vector, limit: 5, cursor: "nope" }),
+      repository.search({ query: "hamburg", subject, limit: 5, cursor: "nope" }),
     ).rejects.toThrow(SpindlePaginationError);
 
     const idCursor = encodeCursor([{ key: "id", direction: "asc" }], ["p_1"]);
     await expect(
       repository.search({
         query: "hamburg",
-        vector,
+        subject,
         limit: 5,
         cursor: idCursor,
       }),
@@ -665,7 +825,7 @@ describe("PostgresRepository.search", () => {
 
   it("rejects a cursor issued for another search mode before querying", async () => {
     const { repository, queries } = createRepository();
-    const text = (t: typeof places) => t.name;
+    const name = (t: typeof places) => t.name;
     const prefixCursor = encodeCursor(
       [
         { key: "$search.relevance.prefix", direction: "desc" },
@@ -684,7 +844,7 @@ describe("PostgresRepository.search", () => {
     await expect(
       repository.search({
         query: "hamburg",
-        text,
+        subject: name,
         mode: "contains",
         limit: 5,
         cursor: prefixCursor,
@@ -693,7 +853,7 @@ describe("PostgresRepository.search", () => {
     await expect(
       repository.search({
         query: "hamburg",
-        text,
+        subject: name,
         mode: "fuzzy",
         limit: 5,
         cursor: containsCursor,
@@ -702,7 +862,7 @@ describe("PostgresRepository.search", () => {
     await expect(
       repository.search({
         query: "hamburg",
-        vector,
+        subject,
         limit: 5,
         cursor: containsCursor,
       }),
@@ -729,7 +889,7 @@ describe("PostgresRepository.search", () => {
       await expect(
         repository.search({
           query: "hamburg",
-          vector,
+          subject,
           limit: 5,
           cursor: token(relevance),
         }),
@@ -749,7 +909,7 @@ describe("PostgresRepository.search", () => {
 
     for (const cursor of [raw('1e999, "p_1"'), raw("0.6, 1e999")]) {
       await expect(
-        repository.search({ query: "hamburg", vector, limit: 5, cursor }),
+        repository.search({ query: "hamburg", subject, limit: 5, cursor }),
       ).rejects.toThrow(SpindlePaginationError);
     }
 
@@ -774,7 +934,7 @@ describe("PostgresRepository.search", () => {
       await expect(
         repository.search({
           query: "hamburg",
-          vector,
+          subject,
           limit: 5,
           cursor: token(value),
         }),
@@ -801,7 +961,7 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "hamburg",
-      vector: (t) => buildSearchVector([t.name]),
+      subject: (t) => buildSearchSubject([t.name]),
       limit: 5,
       cursor,
     });
@@ -812,13 +972,13 @@ describe("PostgresRepository.search", () => {
   it("accepts an explicit prefix mode and rejects unknown modes", async () => {
     const { repository, queries } = createRepository();
 
-    await repository.search({ query: "hamburg", vector, mode: "prefix", limit: 5 });
+    await repository.search({ query: "hamburg", subject, mode: "prefix", limit: 5 });
     expect(queries[0]?.sql).toContain("@@ to_tsquery");
 
     await expect(
       repository.search({
         query: "hamburg",
-        vector,
+        subject,
         mode: "unknown" as "prefix",
         limit: 5,
       }),
@@ -831,7 +991,7 @@ describe("PostgresRepository.search", () => {
     await repository.search({
       where: { organizationId: "org_1" },
       query: "  UNION  42 ",
-      text: (t) => t.name,
+      subject: (t) => t.name,
       mode: "contains",
       limit: 5,
     });
@@ -853,26 +1013,26 @@ describe("PostgresRepository.search", () => {
     expect(queries[0]?.params).not.toContain("union 42");
   });
 
-  it("accepts SQL expressions, built search text and columns as contains text", async () => {
+  it("accepts SQL expressions, built search subjects and columns as contains targets", async () => {
     const { repository, queries } = createRepository();
     const combined = (t: typeof places) => sql`lower(${t.name})`;
-    const text = (t: typeof places) => buildSearchText([t.name, t.description]);
+    const built = (t: typeof places) => buildSearchSubject([t.name, t.description]);
 
     await repository.search({
       query: "union",
-      text: combined,
+      subject: combined,
       mode: "contains",
       limit: 5,
     });
     await repository.search({
       query: "union",
-      text,
+      subject: built,
       mode: "contains",
       limit: 5,
     });
     await repository.search({
       query: "union",
-      text: places.name,
+      subject: places.name,
       mode: "contains",
       limit: 5,
     });
@@ -889,13 +1049,13 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "union",
-      text: (t) => buildSearchText([t.name, t.description]),
+      subject: (t) => buildSearchSubject([t.name, t.description]),
       mode: "contains",
       limit: 5,
     });
     await repository.search({
       query: "union",
-      text: (t) => buildSearchText({ A: [t.name], C: [t.description] }),
+      subject: (t) => buildSearchSubject({ A: [t.name], C: [t.description] }),
       mode: "contains",
       limit: 5,
     });
@@ -927,7 +1087,7 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "union",
-      text: (t) => t.name,
+      subject: (t) => t.name,
       weights: (t) => ({ B: [t.name], D: [t.description] }),
       mode: "contains",
       limit: 5,
@@ -944,6 +1104,24 @@ describe("PostgresRepository.search", () => {
     expect(text).toMatch(/\) \/ \(\$\d+ \* \(0\.4 \+ 0\.1\)\)/);
     expect(text).not.toContain("word_similarity");
     expect(text).not.toContain("<%");
+  });
+
+  it("lets request weights override the fields a subject carries", async () => {
+    const { repository, queries } = createRepository();
+
+    await repository.search({
+      query: "union",
+      subject: (t) => buildSearchSubject([t.name, t.description]),
+      weights: (t) => ({ D: [t.description] }),
+      mode: "contains",
+      limit: 5,
+    });
+
+    const text = queries[0]?.sql ?? "";
+    expect(text).toMatch(
+      /\(case when coalesce\("places"\."description", ''\) ilike '%' \|\| \$\d+ \|\| '%' then 1::double precision else 0::double precision end\) \* 0\.1/,
+    );
+    expect(text).toMatch(/\) \/ \(\$\d+ \* \(0\.1\)\)/);
   });
 
   it("returns a contains entity page and continues after the score and id", async () => {
@@ -963,7 +1141,7 @@ describe("PostgresRepository.search", () => {
 
     const page = await repository.search({
       query: "hamburg",
-      text: (t) => t.name,
+      subject: (t) => t.name,
       mode: "contains",
       limit: 1,
       cursor,
@@ -992,7 +1170,7 @@ describe("PostgresRepository.search", () => {
       await expect(
         repository.search({
           query,
-          text: (t) => t.name,
+          subject: (t) => t.name,
           mode: "contains",
           limit: 5,
         }),
@@ -1001,14 +1179,14 @@ describe("PostgresRepository.search", () => {
     }
   });
 
-  it("rejects invalid contains text expressions and weights before querying", async () => {
+  it("rejects invalid contains subjects and weights before querying", async () => {
     const { repository, queries } = createRepository();
 
-    for (const text of ["name", () => "name", null]) {
+    for (const invalid of ["name", () => "name", null]) {
       await expect(
         repository.search({
           query: "union",
-          text: text as unknown as SearchText<typeof places>,
+          subject: invalid as unknown as SearchSubjectTarget<typeof places>,
           mode: "contains",
           limit: 5,
         }),
@@ -1019,7 +1197,7 @@ describe("PostgresRepository.search", () => {
       await expect(
         repository.search({
           query: "union",
-          text: (t) => t.name,
+          subject: (t) => t.name,
           weights: weights as unknown as SearchWeights<typeof places>,
           mode: "contains",
           limit: 5,
@@ -1030,7 +1208,7 @@ describe("PostgresRepository.search", () => {
     await expect(
       repository.search({
         query: "union",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         weights: {} as SearchWeights<typeof places>,
         mode: "contains",
         limit: 5,
@@ -1046,7 +1224,7 @@ describe("PostgresRepository.search", () => {
     await repository.search({
       where: { organizationId: "org_1" },
       query: "  UNION  stoff ",
-      text: (t) => t.name,
+      subject: (t) => t.name,
       mode: "fuzzy",
       limit: 5,
     });
@@ -1071,26 +1249,26 @@ describe("PostgresRepository.search", () => {
     expect(queries[0]?.params).not.toContain("union stoff");
   });
 
-  it("accepts SQL expressions, built search text and columns as fuzzy text", async () => {
+  it("accepts SQL expressions, built search subjects and columns as fuzzy targets", async () => {
     const { repository, queries } = createRepository();
     const combined = (t: typeof places) => sql`lower(${t.name})`;
-    const text = (t: typeof places) => buildSearchText([t.name, t.description]);
+    const built = (t: typeof places) => buildSearchSubject([t.name, t.description]);
 
     await repository.search({
       query: "union",
-      text: combined,
+      subject: combined,
       mode: "fuzzy",
       limit: 5,
     });
     await repository.search({
       query: "union",
-      text,
+      subject: built,
       mode: "fuzzy",
       limit: 5,
     });
     await repository.search({
       query: "union",
-      text: places.name,
+      subject: places.name,
       mode: "fuzzy",
       limit: 5,
     });
@@ -1107,13 +1285,13 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "union",
-      text: (t) => buildSearchText([t.name, t.description]),
+      subject: (t) => buildSearchSubject([t.name, t.description]),
       mode: "fuzzy",
       limit: 5,
     });
     await repository.search({
       query: "union",
-      text: (t) => buildSearchText({ A: [t.name], C: [t.description] }),
+      subject: (t) => buildSearchSubject({ A: [t.name], C: [t.description] }),
       mode: "fuzzy",
       limit: 5,
     });
@@ -1151,7 +1329,7 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "union",
-      text: (t) => t.name,
+      subject: (t) => t.name,
       weights: (t) => ({ B: [t.name], D: [t.description] }),
       mode: "fuzzy",
       limit: 5,
@@ -1182,7 +1360,7 @@ describe("PostgresRepository.search", () => {
       await expect(
         repository.search({
           query: "union",
-          text: (t) => t.name,
+          subject: (t) => t.name,
           weights: weights as unknown as SearchWeights<typeof places>,
           mode: "fuzzy",
           limit: 5,
@@ -1199,7 +1377,7 @@ describe("PostgresRepository.search", () => {
     await expect(
       repository.search({
         query: "a ab",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 5,
       }),
@@ -1208,7 +1386,7 @@ describe("PostgresRepository.search", () => {
 
     await repository.search({
       query: "un depot",
-      text: (t) => t.name,
+      subject: (t) => t.name,
       mode: "fuzzy",
       limit: 5,
     });
@@ -1237,7 +1415,7 @@ describe("PostgresRepository.search", () => {
 
     const page = await repository.search({
       query: "hamburg",
-      text: (t) => t.name,
+      subject: (t) => t.name,
       mode: "fuzzy",
       limit: 1,
       cursor,
@@ -1266,7 +1444,7 @@ describe("PostgresRepository.search", () => {
       await expect(
         repository.search({
           query,
-          text: (t) => t.name,
+          subject: (t) => t.name,
           mode: "fuzzy",
           limit: 5,
         }),
@@ -1275,14 +1453,14 @@ describe("PostgresRepository.search", () => {
     }
   });
 
-  it("rejects invalid fuzzy text expressions before querying", async () => {
+  it("rejects invalid fuzzy subjects before querying", async () => {
     const { repository, queries } = createRepository();
 
-    for (const text of ["name", () => "name", null]) {
+    for (const invalid of ["name", () => "name", null]) {
       await expect(
         repository.search({
           query: "union",
-          text: text as unknown as SearchText<typeof places>,
+          subject: invalid as unknown as SearchSubjectTarget<typeof places>,
           mode: "fuzzy",
           limit: 5,
         }),
