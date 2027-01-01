@@ -130,6 +130,132 @@ This package runs the same repository contract as `@softzweig/spindle-memory`
 (`packages/core/test/contract`) against PGlite and libSQL, so the adapters stay
 interchangeable: the same call returns the same result, transactions included.
 
+## Full-text search
+
+`PostgresRepository.search` runs a ranked PostgreSQL full-text search and pages the
+matches with the same opaque cursor format as `paginate`:
+
+```ts
+import { PostgresRepository, buildSearchVector } from "@softzweig/spindle-drizzle/pg-core";
+
+const locations = PostgresRepository.of(db, locationsTable);
+
+const page = await locations.search({
+  where: { organizationId },
+  query: "hamburg depot",
+  vector: (t) => buildSearchVector([t.name, t.formattedAddress]),
+  limit: 25,
+  cursor,
+});
+```
+
+The query is split into Unicode letter and number tokens. Every token is matched as a prefix
+and combined with AND, so punctuation, quotes and `tsquery` operators in user input are
+treated as text instead of syntax. An empty or punctuation-only query returns an empty page
+without querying. Existing repository `where` filters are applied alongside the search
+predicate.
+
+Matches are ranked with `ts_rank`, ordered by relevance descending and then `id` ascending.
+The cursor carries the relevance score and id under the fixed logical order
+`[["$search.relevance", "desc"], ["id", "asc"]]`; replaying it with another order throws
+`SpindlePaginationError`. As with `paginate`, callers reset the cursor when they change the
+query or filters. Returned entities do not gain or lose fields, including fields named `rank`
+or `relevance`, which the internal ranking stays separate from.
+
+`buildSearchVector` is optional. `vector` may return any Drizzle `SQL` expression or an
+existing `tsvector` column, and the repository runs the search on its current database handle
+so it participates in `transaction`.
+
+### Search vectors
+
+`buildSearchVector` builds a weighted `tsvector` expression. Implicit weighting assigns A
+through D by position, for up to four fields:
+
+```ts
+buildSearchVector([locations.name, locations.formattedAddress, locations.description]);
+```
+
+Explicit weighting groups fields under the weight they receive:
+
+```ts
+buildSearchVector({
+  A: [locations.name, locations.reference],
+  B: [locations.formattedAddress],
+  C: [locations.description],
+});
+```
+
+Nullable fields are coalesced to an empty string. The text search configuration defaults to
+`simple` and can be overridden for both the builder and `search`:
+
+```ts
+const page = await locations.search({
+  query: "hamburg depot",
+  config: "english",
+  vector: (t, config) => buildSearchVector([t.name, t.formattedAddress], { config }),
+  limit: 25,
+});
+```
+
+The vector expression embeds the configuration as a constant with no bind parameters, and
+column fields are referenced by their bare column name. The same builder call can therefore
+be used directly in a Drizzle GIN expression index definition and is recognized by a `search`
+using the same vector and configuration:
+
+```ts
+import { index, pgTable, text } from "drizzle-orm/pg-core";
+
+const locations = pgTable(
+  "locations",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    formattedAddress: text("formatted_address"),
+    description: text("description"),
+  },
+  (t) => [
+    index("locations_search_idx").using(
+      "gin",
+      buildSearchVector([t.name, t.formattedAddress, t.description]),
+    ),
+  ],
+);
+```
+
+The same expression can define a stored generated `tsvector` column with
+`.generatedAlwaysAs()`. Search can use and index the generated column directly, and PostgreSQL
+keeps it in sync on every write:
+
+```ts
+import { type SQL } from "drizzle-orm";
+import { customType, index, pgTable, text } from "drizzle-orm/pg-core";
+
+const tsvector = customType<{ data: string; driverData: string }>({
+  dataType: () => "tsvector",
+});
+
+const locations = pgTable(
+  "locations",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    formattedAddress: text("formatted_address"),
+    description: text("description"),
+    searchVector: tsvector("search_vector").generatedAlwaysAs(
+      (): SQL =>
+        buildSearchVector([locations.name, locations.formattedAddress, locations.description]),
+    ),
+  },
+  (t) => [index("locations_search_idx").using("gin", t.searchVector)],
+);
+
+const page = await locationsRepository.search({
+  query: "hamburg depot",
+  vector: (t) => t.searchVector,
+  limit: 25,
+});
+```
+
 ## Transactions
 
 `transaction` runs the callback against a copy of the repository bound to the

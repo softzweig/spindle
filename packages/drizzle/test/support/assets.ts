@@ -4,6 +4,7 @@ import { integer, pgTable, text, timestamp } from "drizzle-orm/pg-core";
 import type { Asset } from "../../../core/test/contract/repository.contract.js";
 import type { DrizzleFilterValue } from "../../src/filter.js";
 import { AbstractDrizzleRepository, type DrizzleDatabase } from "../../src/repository.js";
+import { createTableSql } from "./drizzle-ddl.js";
 
 export const assets = pgTable("assets", {
   id: text("id").primaryKey(),
@@ -13,8 +14,7 @@ export const assets = pgTable("assets", {
   createdAt: timestamp("created_at", { mode: "date" }).notNull(),
 });
 
-export const assetsDdl =
-  'create table "assets" ("id" text primary key, "key" text not null, "size" integer not null, "note" text, "created_at" timestamp not null)';
+export const assetsDdl = createTableSql(assets);
 
 export type AssetRow = typeof assets.$inferSelect;
 

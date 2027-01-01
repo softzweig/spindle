@@ -3,9 +3,22 @@ import {
   type EntityFilter,
   type EntityId,
   type EntityInsert,
+  type LogicalOrder,
+  type Page,
+  type PageRequest,
   RepositoryError,
+  SpindlePaginationError,
 } from "@softzweig/spindle-core/repository";
-import { getTableColumns, type InferInsertModel, type InferSelectModel } from "drizzle-orm";
+import {
+  and,
+  Column,
+  getTableColumns,
+  type InferInsertModel,
+  type InferSelectModel,
+  is,
+  SQL,
+  sql,
+} from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
 import type { DrizzleFilterValue } from "../filter.js";
 import {
@@ -14,6 +27,7 @@ import {
   type DrizzleRepositoryOptions,
   type RowEntity,
 } from "../repository.js";
+import { keysetAfter, orderOf, type ProjectingSelect, sortsOf } from "../sql-pagination.js";
 import {
   containsMergeJson,
   isJsonColumn,
@@ -23,6 +37,7 @@ import {
   type MergeJsonOptions,
   mergeJsonExpression,
 } from "./json.js";
+import { buildSearchVector, DEFAULT_SEARCH_CONFIG, searchTokens, toTsQuery } from "./search.js";
 
 type PatchValueInput = Readonly<{
   property: string;
@@ -34,6 +49,48 @@ type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<
   RowEntity<TTable>,
   DrizzleFilterValue
 >;
+
+/** A resolved search vector: a callback receiving the table and config, or an expression. */
+export type SearchVector<TTable extends PgTable = PgTable> =
+  | Column
+  | SQL
+  | ((table: TTable, config: string) => Column | SQL);
+
+/** A ranked search page request: the page options without `orderBy`, plus the query and vector. */
+export type SearchPageRequest<TEntity extends Entity, TFilter, TTable extends PgTable> = Readonly<
+  Omit<PageRequest<TEntity, TFilter>, "orderBy"> & {
+    /** The user search string; normalized and tokenized before it reaches SQL. */
+    query: string;
+    /** The vector to match and rank, from `buildSearchVector` or any column or SQL expression. */
+    vector: SearchVector<TTable>;
+    /** The text search configuration; `simple` when omitted. */
+    config?: string;
+  }
+>;
+
+/** A ranked row before it is projected back into its entity. */
+type RankedRow<TEntity extends Entity> = Readonly<{
+  entity: TEntity;
+  relevance: number;
+}>;
+
+type SearchQueryRequest<TTable extends PgTable, TFilter> = Readonly<{
+  where?: TFilter;
+  query: string;
+  vector: SearchVector<TTable>;
+  config: string;
+  after?: readonly unknown[];
+  limit: number;
+}>;
+
+/** The logical cursor key of the relevance score; namespaced so no entity field collides. */
+const SEARCH_RELEVANCE_KEY = "$search.relevance";
+
+/** The fixed order a ranked search page walks: relevance descending, then id ascending. */
+const searchOrder = (): LogicalOrder => [
+  { key: SEARCH_RELEVANCE_KEY, direction: "desc" },
+  { key: "id", direction: "asc" },
+];
 
 /**
  * Postgres binding for entities whose DTO is exactly their table row, so both
@@ -72,6 +129,98 @@ export class PostgresRepository<
     options: DrizzleRepositoryOptions<TEntity> = {},
   ): PostgresRepository<TTable, TEntity, TFilter & EntityFilter<TEntity, DrizzleFilterValue>> {
     return new PostgresRepository(db, table, options);
+  }
+
+  /**
+   * One page of ranked full-text search matches, ordered by relevance descending and id
+   * ascending.
+   *
+   * @note
+   * Ranked full-text searches are by its very nature approximate and paginated.
+   * In the decision of naming this function, we chose `search` to reflect its focus on full-text
+   * search rather than general filtering. Hence, the pagination is a natural extension and
+   * follows the same conventions as other paginated queries.
+   *
+   * @implNote
+   * `query` is split into Unicode letter and number tokens, matched as prefixes with AND
+   * semantics against `vector`. `where` is applied through the repository's own filters.
+   * `vector` may be built with `buildSearchVector`, a custom SQL expression or an existing
+   * `tsvector` column. The cursor resumes after the last row's relevance and id; as with
+   * `paginate`, callers reset it when they change the query or filters.
+   *
+   * @example
+   * ```ts
+   * import { PostgresRepository, buildSearchVector } from "@softzweig/spindle-drizzle/pg-core";
+   *
+   * const locations = PostgresRepository.of(db, locationsTable);
+   *
+   * const page = await locations.search({
+   *   where: { organizationId },
+   *   query: "hamburg depot",
+   *   vector: (t) => buildSearchVector([t.name, t.formattedAddress]),
+   *   limit: 25,
+   *   cursor,
+   * });
+   * ```
+   *
+   * @see {@link buildSearchVector}
+   * @see https://github.com/softzweig/spindle/issues/41
+   * @human
+   */
+  async search(
+    request: Readonly<SearchPageRequest<TEntity, TFilter, TTable>>,
+  ): Promise<Page<TEntity>> {
+    const { limit, cursor, where, query, vector, config = DEFAULT_SEARCH_CONFIG } = request;
+
+    const page = await this.paginateRows<RankedRow<TEntity>>({
+      order: searchOrder(),
+      limit,
+      cursor,
+      fetch: (after, fetchLimit) =>
+        this.fetchSearchPage({ where, query, vector, config, after, limit: fetchLimit }),
+      cursorValues: (row) => [row.relevance, row.entity.id],
+    });
+
+    return { items: page.items.map((row) => row.entity), nextCursor: page.nextCursor };
+  }
+
+  /** Selects ranked rows for one search page; the cursor is built before entity projection. */
+  private async fetchSearchPage(
+    request: Readonly<SearchQueryRequest<TTable, TFilter>>,
+  ): Promise<RankedRow<TEntity>[]> {
+    const { where, query, vector, config, after, limit } = request;
+    const tokens = searchTokens(query);
+    if (tokens.length === 0) return [];
+    if (after !== undefined) assertSearchAfter(after);
+
+    const searchVector = resolveSearchVector(this.table, vector, config);
+    const tsquery = toTsQuery(config, tokens);
+    const relevance = sql`ts_rank(${searchVector}, ${tsquery})::double precision`;
+    const sorts = sortsOf(this.table, searchOrder(), after, (key) =>
+      key === SEARCH_RELEVANCE_KEY ? relevance : undefined,
+    );
+
+    const scoped = and(
+      where && this.where(where),
+      sql`${searchVector} @@ ${tsquery}`,
+      after === undefined ? undefined : keysetAfter(sorts),
+    );
+
+    const columns = getTableColumns(this.table);
+    const alias = relevanceAlias(columns);
+    const rows = await (this.db.select as unknown as ProjectingSelect)({
+      ...columns,
+      [alias]: relevance,
+    })
+      .from(this.source())
+      .where(scoped)
+      .orderBy(...orderOf(sorts))
+      .limit(limit);
+
+    return rows.map(({ [alias]: rank, ...entity }) => ({
+      entity: this.toDto(entity as InferSelectModel<TTable>),
+      relevance: Number(rank),
+    }));
   }
 
   /**
@@ -158,4 +307,36 @@ export class PostgresRepository<
   override idFilter(ids: readonly EntityId<TEntity>[]): TFilter {
     return { id: [...ids] } as unknown as TFilter;
   }
+}
+
+/** Resolves a request's vector against the repository's table. */
+function resolveSearchVector<TTable extends PgTable>(
+  table: TTable,
+  vector: SearchVector<TTable>,
+  config: string,
+): Column | SQL {
+  const expression = typeof vector === "function" ? vector(table, config) : vector;
+
+  if (is(expression, Column) || is(expression, SQL)) return expression;
+
+  throw new TypeError("search vector must be a column or a SQL expression");
+}
+
+/** Validates decoded cursor values before they enter search predicates. */
+function assertSearchAfter([relevance, id]: readonly unknown[]): void {
+  if (typeof relevance !== "number" || !Number.isFinite(relevance)) {
+    throw new SpindlePaginationError("search cursor relevance must be a finite number");
+  }
+
+  if (typeof id === "number" ? !Number.isFinite(id) : typeof id !== "string") {
+    throw new SpindlePaginationError("search cursor id must be a string or a number");
+  }
+}
+
+/** A select key for the rank that cannot collide with the table's own columns. */
+function relevanceAlias(columns: Record<string, Column>): string {
+  let alias = "$spindle.search.relevance";
+  while (Object.hasOwn(columns, alias)) alias = `_${alias}`;
+
+  return alias;
 }

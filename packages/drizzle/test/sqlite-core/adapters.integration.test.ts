@@ -7,7 +7,8 @@ import type { DrizzleContext } from "../../src/repository.js";
 import { createSqliteAdapters } from "../../src/sqlite-core/adapters.js";
 import { SqliteRepository } from "../../src/sqlite-core/repositories.js";
 import { describeAdapters } from "../contract/adapters.integration.js";
-import { type AssetFilter, assetsDdl } from "../support/assets.js";
+import type { AssetFilter } from "../support/assets.js";
+import { createTableSql } from "../support/drizzle-ddl.js";
 
 const assets = sqliteTable("assets", {
   id: text("id").primaryKey(),
@@ -16,6 +17,8 @@ const assets = sqliteTable("assets", {
   note: text("note"),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
 });
+
+const assetsDdl = createTableSql(assets);
 
 type AssetRepository = Repository<Asset, DrizzleContext, AssetFilter>;
 

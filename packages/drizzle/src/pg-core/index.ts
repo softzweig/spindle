@@ -8,3 +8,11 @@ export {
   mergeJsonExpression,
 } from "./json.js";
 export * from "./repositories.js";
+export type {
+  SearchField,
+  SearchVectorInput,
+  SearchVectorOptions,
+  SearchWeight,
+  WeightedSearchFields,
+} from "./search.js";
+export { buildSearchVector } from "./search.js";
