@@ -4,9 +4,11 @@ import {
   type EntityId,
   type EntityInsert,
   type LogicalOrder,
+  type OrderBy,
   type Page,
   type PageRequest,
   RepositoryError,
+  resolveOrder,
   SpindlePaginationError,
 } from "@softzweig/spindle-core/repository";
 import {
@@ -72,6 +74,17 @@ type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<
   DrizzleFilterValue
 >;
 
+/** The ranked search modes a request selects. */
+export type SearchMode = (typeof SearchMode)[keyof typeof SearchMode];
+
+export const SearchMode = Object.freeze({
+  PREFIX: "prefix",
+  CONTAINS: "contains",
+  FUZZY: "fuzzy",
+});
+
+const SEARCH_MODES = Object.freeze(Object.values(SearchMode));
+
 /** A resolved search vector: a callback receiving the table and config, or an expression. */
 export type SearchVector<TTable extends PgTable = PgTable> =
   | Column
@@ -102,6 +115,11 @@ export type PrefixSearchRequest<TEntity extends Entity, TFilter, TTable extends 
     vector: SearchVector<TTable>;
     /** The text search configuration; `simple` when omitted. */
     config?: string;
+    /**
+     * Breaks ties between equally relevant matches; relevance always ranks first. Omitted
+     * uses the repository's default order, with id as the final tie-breaker.
+     */
+    orderBy?: OrderBy<TEntity>;
     mode?: "prefix";
   }
 >;
@@ -129,6 +147,11 @@ export type ContainsSearchRequest<
      * `buildSearchText` target; set it when `text` is a column or custom SQL.
      */
     weights?: SearchWeights<TTable>;
+    /**
+     * Breaks ties between equally relevant matches; relevance always ranks first. Omitted
+     * uses the repository's default order, with id as the final tie-breaker.
+     */
+    orderBy?: OrderBy<TEntity>;
     /** Selects case-insensitive substring matching; `pg_trgm` is only needed for its GIN index. */
     mode: "contains";
   }
@@ -152,6 +175,11 @@ export type FuzzySearchRequest<TEntity extends Entity, TFilter, TTable extends P
      * `buildSearchText` target; set it when `text` is a column or custom SQL.
      */
     weights?: SearchWeights<TTable>;
+    /**
+     * Breaks ties between equally relevant matches; relevance always ranks first. Omitted
+     * uses the repository's default order, with id as the final tie-breaker.
+     */
+    orderBy?: OrderBy<TEntity>;
     /** Selects trigram fuzzy matching; requires the `pg_trgm` extension. */
     mode: "fuzzy";
   }
@@ -171,6 +199,7 @@ type RankedRow<TEntity extends Entity> = Readonly<{
 
 type SearchQueryRequest<TTable extends PgTable, TFilter> = Readonly<{
   where?: TFilter;
+  order: LogicalOrder;
   query: string;
   vector: SearchVector<TTable>;
   config: string;
@@ -180,6 +209,7 @@ type SearchQueryRequest<TTable extends PgTable, TFilter> = Readonly<{
 
 type TextSearchQueryRequest<TTable extends PgTable, TFilter> = Readonly<{
   where?: TFilter;
+  order: LogicalOrder;
   query: string;
   text: SearchText<TTable>;
   weights?: SearchWeights<TTable>;
@@ -189,20 +219,53 @@ type TextSearchQueryRequest<TTable extends PgTable, TFilter> = Readonly<{
 
 type RankedPageQuery<TFilter> = Readonly<{
   where?: TFilter;
+  order: LogicalOrder;
   match: SQL;
   relevance: SQL;
   after?: readonly unknown[];
   limit: number;
 }>;
 
-/** The logical cursor key of the relevance score; namespaced so no entity field collides. */
-const SEARCH_RELEVANCE_KEY = "$search.relevance";
+/** The logical cursor key prefix of the relevance score; namespaced so no entity field collides. */
+const SEARCH_RELEVANCE_PREFIX = "$search.relevance";
 
-/** The fixed order a ranked search page walks: relevance descending, then id ascending. */
-const searchOrder = (): LogicalOrder => [
-  { key: SEARCH_RELEVANCE_KEY, direction: "desc" },
-  { key: "id", direction: "asc" },
-];
+/**
+ * The logical cursor key of the relevance score for one mode. Scoping the key by mode makes a
+ * cursor from another mode fail the order check instead of resuming at a meaningless score.
+ */
+const searchRelevanceKey = (mode: SearchMode): string => `${SEARCH_RELEVANCE_PREFIX}.${mode}`;
+
+/** Whether a logical order key belongs to the reserved relevance namespace. */
+const isRelevanceKey = (key: string): boolean => key.startsWith(SEARCH_RELEVANCE_PREFIX);
+
+/** The mode a search request selects; `prefix` when omitted. */
+function searchMode(mode: string | undefined): SearchMode {
+  const selected = mode ?? SearchMode.PREFIX;
+  const known = SEARCH_MODES.find((candidate) => candidate === selected);
+  if (!known) throw new TypeError(`unknown search mode "${selected}"`);
+
+  return known;
+}
+
+/**
+ * The order a ranked search page walks: relevance descending first, then the requested
+ * `orderBy` or the repository's default order, then id. Relevance always prevails; the
+ * requested order only breaks ties between equal scores.
+ */
+function searchOrder<TEntity extends Entity>(
+  mode: SearchMode,
+  orderBy: OrderBy<TEntity> | undefined,
+  fallback: OrderBy<TEntity> | undefined,
+): LogicalOrder {
+  const requested = resolveOrder(orderBy, fallback);
+  if (requested.some(({ key }) => isRelevanceKey(String(key)))) {
+    throw new SpindlePaginationError(
+      `orderBy cannot use the reserved search key "${SEARCH_RELEVANCE_PREFIX}"`,
+    );
+  }
+
+  return [{ key: searchRelevanceKey(mode), direction: "desc" }, ...requested];
+}
 
 /**
  * Postgres binding for entities whose DTO is exactly their table row, so both
@@ -244,7 +307,9 @@ export class PostgresRepository<
   }
 
   /**
-   * One page of ranked matches, ordered by relevance descending, then id ascending.
+   * One page of ranked matches, ordered by relevance descending. The request's `orderBy`,
+   * or the repository's default order when omitted, breaks ties between equally relevant
+   * matches; id follows as the final tie-breaker, so relevance always prevails.
    *
    * Modes:
    * - `prefix` (default): tokenized prefix match against `vector`, ranked with `ts_rank`.
@@ -255,11 +320,13 @@ export class PostgresRepository<
    *
    * `text` can be a `buildSearchText` expression, a column or a SQL expression. `weights`, or
    * the fields `buildSearchText` carries, rank matches by field importance without changing
-   * which rows match. Without weights, all contains matches score 1 and id breaks ties.
+   * which rows match. Without weights every contains match scores 1, so only `orderBy` and
+   * id break ties.
    *
    * Use prefix search for long content and contains or fuzzy for short, selective fields; see
    * the README for measurements. Paging works like `paginate`: pass `limit` and the previous
-   * `cursor`, and reset the cursor when the query, filters or weights change.
+   * `cursor`, and reset the cursor when the query, filters, weights, mode or order change; a
+   * cursor issued for another mode or order is rejected.
    *
    * @example
    * ```ts
@@ -278,11 +345,11 @@ export class PostgresRepository<
   async search(
     request: Readonly<SearchPageRequest<TEntity, TFilter, TTable>>,
   ): Promise<Page<TEntity>> {
-    const { limit, cursor, where, query } = request;
-    const requestedMode: string | undefined = request.mode;
+    const { limit, cursor, where, query, orderBy } = request;
+    const order = searchOrder(searchMode(request.mode), orderBy, this.orderBy);
 
     const page = await this.paginateRows<RankedRow<TEntity>>({
-      order: searchOrder(),
+      order,
       limit,
       cursor,
       fetch: (after, fetchLimit) => {
@@ -290,6 +357,7 @@ export class PostgresRepository<
           case "contains":
             return this.fetchContainsSearchPage({
               where,
+              order,
               query,
               text: request.text,
               weights: request.weights,
@@ -300,6 +368,7 @@ export class PostgresRepository<
           case "fuzzy":
             return this.fetchFuzzySearchPage({
               where,
+              order,
               query,
               text: request.text,
               weights: request.weights,
@@ -311,18 +380,16 @@ export class PostgresRepository<
           case undefined:
             return this.fetchVectorSearchPage({
               where,
+              order,
               query,
               vector: request.vector,
               config: request.config ?? DEFAULT_SEARCH_CONFIG,
               after,
               limit: fetchLimit,
             });
-
-          default:
-            throw new TypeError(`unknown search mode "${String(requestedMode)}"`);
         }
       },
-      cursorValues: (row) => [row.relevance, row.entity.id],
+      cursorValues: (row) => rankedCursorValues(row, order),
     });
 
     return { items: page.items.map((row) => row.entity), nextCursor: page.nextCursor };
@@ -332,7 +399,7 @@ export class PostgresRepository<
   private async fetchVectorSearchPage(
     request: Readonly<SearchQueryRequest<TTable, TFilter>>,
   ): Promise<RankedRow<TEntity>[]> {
-    const { where, query, vector, config, after, limit } = request;
+    const { where, order, query, vector, config, after, limit } = request;
     const tokens = searchTokens(query);
     if (tokens.length === 0) return [];
     if (after !== undefined) assertSearchAfter(after);
@@ -343,6 +410,7 @@ export class PostgresRepository<
 
     return this.selectRankedPage({
       where,
+      order,
       match: sql`${searchVector} @@ ${tsquery}`,
       relevance,
       after,
@@ -354,7 +422,7 @@ export class PostgresRepository<
   private async fetchContainsSearchPage(
     request: Readonly<TextSearchQueryRequest<TTable, TFilter>>,
   ): Promise<RankedRow<TEntity>[]> {
-    const { where, query, text, weights, after, limit } = request;
+    const { where, order, query, text, weights, after, limit } = request;
     const tokens = searchTokens(query);
     if (!tokens.length) return [];
     if (after !== undefined) assertSearchAfter(after);
@@ -375,6 +443,7 @@ export class PostgresRepository<
 
     return this.selectRankedPage({
       where,
+      order,
       match: matches,
       relevance,
       after,
@@ -386,7 +455,7 @@ export class PostgresRepository<
   private async fetchFuzzySearchPage(
     request: Readonly<TextSearchQueryRequest<TTable, TFilter>>,
   ): Promise<RankedRow<TEntity>[]> {
-    const { where, query, text, weights, after, limit } = request;
+    const { where, order, query, text, weights, after, limit } = request;
     const tokens = fuzzySearchTokens(query);
     if (!tokens.length) return [];
     if (after !== undefined) assertSearchAfter(after);
@@ -407,6 +476,7 @@ export class PostgresRepository<
 
     return this.selectRankedPage({
       where,
+      order,
       match: matches,
       relevance,
       after,
@@ -418,9 +488,9 @@ export class PostgresRepository<
   private async selectRankedPage(
     request: Readonly<RankedPageQuery<TFilter>>,
   ): Promise<RankedRow<TEntity>[]> {
-    const { where, match, relevance, after, limit } = request;
-    const sorts = sortsOf(this.table, searchOrder(), after, (key) =>
-      key === SEARCH_RELEVANCE_KEY ? relevance : undefined,
+    const { where, order, match, relevance, after, limit } = request;
+    const sorts = sortsOf(this.table, order, after, (key) =>
+      isRelevanceKey(key) ? relevance : undefined,
     );
 
     const scoped = and(
@@ -433,7 +503,7 @@ export class PostgresRepository<
     const alias = relevanceAlias(columns);
     // Sort by the projected alias so the relevance score is computed once per row instead of
     // again in ORDER BY; the keyset predicate still evaluates the expression on later pages.
-    const order = sorts.map(({ expression, direction }) => ({
+    const projectedSorts = sorts.map(({ expression, direction }) => ({
       expression: expression === relevance ? sql`${sql.identifier(alias)}` : expression,
       direction,
     }));
@@ -443,7 +513,7 @@ export class PostgresRepository<
     })
       .from(this.source())
       .where(scoped)
-      .orderBy(...orderOf(order))
+      .orderBy(...orderOf(projectedSorts))
       .limit(limit);
 
     return rows.map(({ [alias]: rank, ...entity }) => ({
@@ -652,14 +722,24 @@ function literalMatch(token: string, expression: SQL): SQL {
   return sql`${expression} ilike '%' || ${token} || '%'`;
 }
 
+/** The cursor values of a ranked row: its relevance, then the entity fields the order walks. */
+function rankedCursorValues<TEntity extends Entity>(
+  row: RankedRow<TEntity>,
+  order: LogicalOrder,
+): unknown[] {
+  const fields = order.slice(1).map(({ key }) => row.entity[key as keyof TEntity]);
+
+  return [row.relevance, ...fields];
+}
+
 /** Validates decoded cursor values before they enter search predicates. */
-function assertSearchAfter([relevance, id]: readonly unknown[]): void {
+function assertSearchAfter([relevance, ...orderValues]: readonly unknown[]): void {
   if (typeof relevance !== "number" || !Number.isFinite(relevance)) {
     throw new SpindlePaginationError("search cursor relevance must be a finite number");
   }
 
-  if (typeof id === "number" ? !Number.isFinite(id) : typeof id !== "string") {
-    throw new SpindlePaginationError("search cursor id must be a string or a number");
+  if (orderValues.includes(null)) {
+    throw new SpindlePaginationError("search cursor order values must not be null");
   }
 }
 

@@ -155,12 +155,15 @@ treated as text instead of syntax. An empty or punctuation-only query returns an
 without querying. Existing repository `where` filters are applied alongside the search
 predicate.
 
-Matches are ranked with `ts_rank`, ordered by relevance descending and then `id` ascending.
-The cursor carries the relevance score and id under the fixed logical order
-`[["$search.relevance", "desc"], ["id", "asc"]]`; replaying it with another order throws
+Matches are ranked with `ts_rank`, ordered by relevance descending. Relevance always
+prevails: `orderBy`, or the repository's default order when omitted, only breaks ties
+between equally relevant matches, with `id` as the final tie-breaker. The cursor carries the
+relevance score followed by the order's sort values, under a logical order that starts with
+`["$search.relevance.<mode>", "desc"]`, for example `["$search.relevance.prefix", "desc"]`;
+the key carries the mode, so replaying a token with another mode or `orderBy` throws
 `SpindlePaginationError`. As with `paginate`, callers reset the cursor when they change the
-query or filters. Returned entities do not gain or lose fields, including fields named `rank`
-or `relevance`, which the internal ranking stays separate from.
+query, filters or order. Returned entities do not gain or lose fields, including fields named
+`rank` or `relevance`, which the internal ranking stays separate from.
 
 Three modes are available. Prefix search (the default, described below) is the right choice
 for long content: its GIN `tsvector` index cost does not grow with the length of the matched
@@ -314,10 +317,10 @@ its factor (A 1.0, B 0.4, C 0.2, D 0.1), fields without the token contribute not
 scores are normalized by the sum of the factors so a match in every field scores 1. Pass
 `weights` to rank across the original columns when `text` is a column or custom expression;
 it overrides the weights a `buildSearchText` target carries. Weights rank matches without
-restricting which fields match. Without weighted fields every match scores 1 and `id`
-ascending breaks ties. The `buildSearchText` and `weights` examples under
-[Text targets and custom weights](#text-targets-and-custom-weights) apply to contains and
-fuzzy requests alike.
+restricting which fields match. Without weighted fields every match scores 1, so only
+`orderBy` and the `id` tie-breaker order the matches. The `buildSearchText` and `weights`
+examples under [Text targets and custom weights](#text-targets-and-custom-weights) apply to
+contains and fuzzy requests alike.
 
 ### Fuzzy matching
 
@@ -372,8 +375,9 @@ of short tokens returns an empty page without querying the database.
 
 #### Ranking and weights
 
-Matches are ordered by relevance, highest first, with `id` ascending as the tie-breaker.
-Relevance is the average per-token score, weighted across the ranked fields. A token that
+Matches are ordered by relevance, highest first; `orderBy`, or the repository's default
+order, and then `id` break ties. Relevance is the average per-token score, weighted across
+the ranked fields. A token that
 occurs literally in the searched text as a case-insensitive substring is scored from literal
 field coverage instead of similarity: each weighted field that contains the token literally
 contributes its field factor (A 1.0, B 0.4, C 0.2, D 0.1), fields without the token
@@ -387,8 +391,8 @@ against the whole text: 1 for a literal occurrence and `word_similarity` otherwi
 Weights affect ranking only. Every field still participates in matching, so a match in a
 lower-weighted field is returned, just ranked below an equally good match in a
 higher-weighted field. Paging works like prefix search: the response returns a `nextCursor`
-with the same cursor format and validation, and callers reset it when `query`, `where` or
-the weights change.
+with the same cursor format and validation, and callers reset it when `query`, `where`, the
+weights or the order change.
 
 `buildSearchText` concatenates fields with spaces, coalescing null values to empty strings,
 and assigns them weights the same way `buildSearchVector` does. Implicit weighting gives A
