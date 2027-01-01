@@ -1,6 +1,6 @@
 {
   "name": "@softzweig/spindle-memory",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "In-memory repository bindings for Spindle.",
   "license": "MIT",
   "repository": {
