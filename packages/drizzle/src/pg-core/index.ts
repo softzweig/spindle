@@ -15,4 +15,9 @@ export type {
   SearchWeight,
   WeightedSearchFields,
 } from "./search.js";
-export { buildSearchVector } from "./search.js";
+export {
+  buildSearchText,
+  buildSearchVector,
+  searchTextIndex,
+  searchVectorIndex,
+} from "./search.js";

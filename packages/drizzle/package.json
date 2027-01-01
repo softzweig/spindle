@@ -36,6 +36,7 @@
     }
   },
   "scripts": {
+    "bench:search": "tsc --project tsconfig.build.json && node scripts/search-bench.ts",
     "build": "tsc --project tsconfig.build.json",
     "dev": "tsc --project tsconfig.build.json --watch",
     "typecheck": "tsc --project tsconfig.json"

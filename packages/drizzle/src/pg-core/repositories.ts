@@ -37,12 +37,34 @@ import {
   type MergeJsonOptions,
   mergeJsonExpression,
 } from "./json.js";
-import { buildSearchVector, DEFAULT_SEARCH_CONFIG, searchTokens, toTsQuery } from "./search.js";
+import {
+  buildSearchVector,
+  DEFAULT_SEARCH_CONFIG,
+  fuzzySearchTokens,
+  type SearchVectorInput,
+  type SearchVectorPart,
+  searchRankingParts,
+  searchTokens,
+  searchWeightFactor,
+  toTsQuery,
+} from "./search.js";
 
 type PatchValueInput = Readonly<{
   property: string;
   value: unknown;
   options?: MergeJsonOptions;
+}>;
+
+type WeightedSimilarityInput = Readonly<{
+  tokens: readonly string[];
+  parts: readonly SearchVectorPart[];
+  textSql: SQL;
+}>;
+
+type WeightedTokenScoreInput = Readonly<{
+  token: string;
+  parts: readonly SearchVectorPart[];
+  textSql: SQL;
 }>;
 
 type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<
@@ -56,17 +78,90 @@ export type SearchVector<TTable extends PgTable = PgTable> =
   | SQL
   | ((table: TTable, config: string) => Column | SQL);
 
-/** A ranked search page request: the page options without `orderBy`, plus the query and vector. */
-export type SearchPageRequest<TEntity extends Entity, TFilter, TTable extends PgTable> = Readonly<
+/** A search text expression: a callback receiving the table, a column or a SQL expression. */
+export type SearchText<TTable extends PgTable = PgTable> =
+  | Column
+  | SQL
+  | ((table: TTable) => Column | SQL);
+
+/** Weighted fields contains and fuzzy ranking use: weighted field input, or a callback producing one. */
+export type SearchWeights<TTable extends PgTable = PgTable> =
+  | SearchVectorInput
+  | ((table: TTable) => SearchVectorInput);
+
+/** A ranked prefix full-text search request over an existing tsvector target. */
+export type PrefixSearchRequest<TEntity extends Entity, TFilter, TTable extends PgTable> = Readonly<
   Omit<PageRequest<TEntity, TFilter>, "orderBy"> & {
     /** The user search string; normalized and tokenized before it reaches SQL. */
     query: string;
-    /** The vector to match and rank, from `buildSearchVector` or any column or SQL expression. */
+    /**
+     * The tsvector expression or column to match and rank. Preferred over the opt-in text
+     * modes for long content: a GIN `tsvector` index costs the same whether a row holds a
+     * name or a multi-kilobyte body.
+     */
     vector: SearchVector<TTable>;
     /** The text search configuration; `simple` when omitted. */
     config?: string;
+    mode?: "prefix";
   }
 >;
+
+/**
+ * A ranked case-insensitive substring search request. Suited to short, selective fields;
+ * index `text` with `searchTextIndex` to accelerate substring checks. See the README for
+ * guidance.
+ */
+export type ContainsSearchRequest<
+  TEntity extends Entity,
+  TFilter,
+  TTable extends PgTable,
+> = Readonly<
+  Omit<PageRequest<TEntity, TFilter>, "orderBy"> & {
+    /** The user search string; normalized and tokenized before it reaches SQL. */
+    query: string;
+    /**
+     * The text expression or column matched by case-insensitive substrings. Keep it short:
+     * substring checks run per candidate row, so long text is expensive.
+     */
+    text: SearchText<TTable>;
+    /**
+     * Weighted fields used to rank matches. Defaults to the weights carried by a
+     * `buildSearchText` target; set it when `text` is a column or custom SQL.
+     */
+    weights?: SearchWeights<TTable>;
+    /** Selects case-insensitive substring matching; `pg_trgm` is only needed for its GIN index. */
+    mode: "contains";
+  }
+>;
+
+/**
+ * A ranked typo-tolerant fuzzy search request. Suited to short, selective fields and
+ * requires the `pg_trgm` extension; see the README for guidance.
+ */
+export type FuzzySearchRequest<TEntity extends Entity, TFilter, TTable extends PgTable> = Readonly<
+  Omit<PageRequest<TEntity, TFilter>, "orderBy"> & {
+    /** The user search string; normalized and tokenized before it reaches SQL. */
+    query: string;
+    /**
+     * The text expression or column matched by substrings and `pg_trgm` word similarity. Keep
+     * it short: matching and ranking run per candidate row, so long text is expensive.
+     */
+    text: SearchText<TTable>;
+    /**
+     * Weighted fields used to rank matches. Defaults to the weights carried by a
+     * `buildSearchText` target; set it when `text` is a column or custom SQL.
+     */
+    weights?: SearchWeights<TTable>;
+    /** Selects trigram fuzzy matching; requires the `pg_trgm` extension. */
+    mode: "fuzzy";
+  }
+>;
+
+/** A ranked search page request: prefix full-text search or opt-in contains or fuzzy search. */
+export type SearchPageRequest<TEntity extends Entity, TFilter, TTable extends PgTable> =
+  | PrefixSearchRequest<TEntity, TFilter, TTable>
+  | ContainsSearchRequest<TEntity, TFilter, TTable>
+  | FuzzySearchRequest<TEntity, TFilter, TTable>;
 
 /** A ranked row before it is projected back into its entity. */
 type RankedRow<TEntity extends Entity> = Readonly<{
@@ -79,6 +174,23 @@ type SearchQueryRequest<TTable extends PgTable, TFilter> = Readonly<{
   query: string;
   vector: SearchVector<TTable>;
   config: string;
+  after?: readonly unknown[];
+  limit: number;
+}>;
+
+type TextSearchQueryRequest<TTable extends PgTable, TFilter> = Readonly<{
+  where?: TFilter;
+  query: string;
+  text: SearchText<TTable>;
+  weights?: SearchWeights<TTable>;
+  after?: readonly unknown[];
+  limit: number;
+}>;
+
+type RankedPageQuery<TFilter> = Readonly<{
+  where?: TFilter;
+  match: SQL;
+  relevance: SQL;
   after?: readonly unknown[];
   limit: number;
 }>;
@@ -132,60 +244,92 @@ export class PostgresRepository<
   }
 
   /**
-   * One page of ranked full-text search matches, ordered by relevance descending and id
-   * ascending.
+   * One page of ranked matches, ordered by relevance descending, then id ascending.
    *
-   * @note
-   * Ranked full-text searches are by its very nature approximate and paginated.
-   * In the decision of naming this function, we chose `search` to reflect its focus on full-text
-   * search rather than general filtering. Hence, the pagination is a natural extension and
-   * follows the same conventions as other paginated queries.
+   * Modes:
+   * - `prefix` (default): tokenized prefix match against `vector`, ranked with `ts_rank`.
+   * - `contains`: case-insensitive substring match over `text`. Every token of any length must
+   *   match, so `"depot 42"` finds `"Hauptdepot 42"`. Exact spelling.
+   * - `fuzzy`: typo-tolerant substring or `pg_trgm` word similarity over `text`. Tokens
+   *   shorter than three characters are ignored; needs the `pg_trgm` extension.
    *
-   * @implNote
-   * `query` is split into Unicode letter and number tokens, matched as prefixes with AND
-   * semantics against `vector`. `where` is applied through the repository's own filters.
-   * `vector` may be built with `buildSearchVector`, a custom SQL expression or an existing
-   * `tsvector` column. The cursor resumes after the last row's relevance and id; as with
-   * `paginate`, callers reset it when they change the query or filters.
+   * `text` can be a `buildSearchText` expression, a column or a SQL expression. `weights`, or
+   * the fields `buildSearchText` carries, rank matches by field importance without changing
+   * which rows match. Without weights, all contains matches score 1 and id breaks ties.
+   *
+   * Use prefix search for long content and contains or fuzzy for short, selective fields; see
+   * the README for measurements. Paging works like `paginate`: pass `limit` and the previous
+   * `cursor`, and reset the cursor when the query, filters or weights change.
    *
    * @example
    * ```ts
-   * import { PostgresRepository, buildSearchVector } from "@softzweig/spindle-drizzle/pg-core";
-   *
-   * const locations = PostgresRepository.of(db, locationsTable);
-   *
-   * const page = await locations.search({
-   *   where: { organizationId },
-   *   query: "hamburg depot",
-   *   vector: (t) => buildSearchVector([t.name, t.formattedAddress]),
+   * await locations.search({
+   *   query: "depot 42",
+   *   text: (t) => buildSearchText([t.name, t.formattedAddress]),
+   *   mode: "contains",
    *   limit: 25,
-   *   cursor,
    * });
    * ```
    *
-   * @see {@link buildSearchVector}
-   * @see https://github.com/softzweig/spindle/issues/41
+   * @see {@link buildSearchVector} for prefix search, {@link buildSearchText} for text modes.
+   * @see [Full-text search](https://github.com/softzweig/spindle/tree/main/packages/drizzle#full-text-search)
    * @human
    */
   async search(
     request: Readonly<SearchPageRequest<TEntity, TFilter, TTable>>,
   ): Promise<Page<TEntity>> {
-    const { limit, cursor, where, query, vector, config = DEFAULT_SEARCH_CONFIG } = request;
+    const { limit, cursor, where, query } = request;
+    const requestedMode: string | undefined = request.mode;
 
     const page = await this.paginateRows<RankedRow<TEntity>>({
       order: searchOrder(),
       limit,
       cursor,
-      fetch: (after, fetchLimit) =>
-        this.fetchSearchPage({ where, query, vector, config, after, limit: fetchLimit }),
+      fetch: (after, fetchLimit) => {
+        switch (request.mode) {
+          case "contains":
+            return this.fetchContainsSearchPage({
+              where,
+              query,
+              text: request.text,
+              weights: request.weights,
+              after,
+              limit: fetchLimit,
+            });
+
+          case "fuzzy":
+            return this.fetchFuzzySearchPage({
+              where,
+              query,
+              text: request.text,
+              weights: request.weights,
+              after,
+              limit: fetchLimit,
+            });
+
+          case "prefix":
+          case undefined:
+            return this.fetchVectorSearchPage({
+              where,
+              query,
+              vector: request.vector,
+              config: request.config ?? DEFAULT_SEARCH_CONFIG,
+              after,
+              limit: fetchLimit,
+            });
+
+          default:
+            throw new TypeError(`unknown search mode "${String(requestedMode)}"`);
+        }
+      },
       cursorValues: (row) => [row.relevance, row.entity.id],
     });
 
     return { items: page.items.map((row) => row.entity), nextCursor: page.nextCursor };
   }
 
-  /** Selects ranked rows for one search page; the cursor is built before entity projection. */
-  private async fetchSearchPage(
+  /** Selects ranked rows for one prefix search page; the cursor is built before projection. */
+  private async fetchVectorSearchPage(
     request: Readonly<SearchQueryRequest<TTable, TFilter>>,
   ): Promise<RankedRow<TEntity>[]> {
     const { where, query, vector, config, after, limit } = request;
@@ -196,25 +340,110 @@ export class PostgresRepository<
     const searchVector = resolveSearchVector(this.table, vector, config);
     const tsquery = toTsQuery(config, tokens);
     const relevance = sql`ts_rank(${searchVector}, ${tsquery})::double precision`;
+
+    return this.selectRankedPage({
+      where,
+      match: sql`${searchVector} @@ ${tsquery}`,
+      relevance,
+      after,
+      limit,
+    });
+  }
+
+  /** Selects ranked rows for one case-insensitive substring search page. */
+  private async fetchContainsSearchPage(
+    request: Readonly<TextSearchQueryRequest<TTable, TFilter>>,
+  ): Promise<RankedRow<TEntity>[]> {
+    const { where, query, text, weights, after, limit } = request;
+    const tokens = searchTokens(query);
+    if (!tokens.length) return [];
+    if (after !== undefined) assertSearchAfter(after);
+
+    const textExpression = resolveSearchText(this.table, text);
+    const textSql = sql`(${textExpression})`;
+    const matches = sql.join(
+      tokens.map((token) => literalMatch(token, textSql)),
+      sql` and `,
+    );
+    const parts = searchRankingParts(
+      typeof weights === "function" ? weights(this.table) : weights,
+      textExpression,
+    );
+    const relevance = !parts?.length
+      ? sql`1::double precision`
+      : weightedLiteralSimilarity(tokens, parts);
+
+    return this.selectRankedPage({
+      where,
+      match: matches,
+      relevance,
+      after,
+      limit,
+    });
+  }
+
+  /** Selects ranked rows for one trigram fuzzy search page. */
+  private async fetchFuzzySearchPage(
+    request: Readonly<TextSearchQueryRequest<TTable, TFilter>>,
+  ): Promise<RankedRow<TEntity>[]> {
+    const { where, query, text, weights, after, limit } = request;
+    const tokens = fuzzySearchTokens(query);
+    if (!tokens.length) return [];
+    if (after !== undefined) assertSearchAfter(after);
+
+    const textExpression = resolveSearchText(this.table, text);
+    const textSql = sql`(${textExpression})`;
+    const matches = sql.join(
+      tokens.map((token) => tokenMatch(token, textSql)),
+      sql` and `,
+    );
+    const parts = searchRankingParts(
+      typeof weights === "function" ? weights(this.table) : weights,
+      textExpression,
+    );
+    const relevance = !parts?.length
+      ? textSimilarity(tokens, textSql)
+      : weightedSimilarity({ tokens, parts, textSql });
+
+    return this.selectRankedPage({
+      where,
+      match: matches,
+      relevance,
+      after,
+      limit,
+    });
+  }
+
+  /** Runs a ranked page select with the common keyset, ordering and projection behavior. */
+  private async selectRankedPage(
+    request: Readonly<RankedPageQuery<TFilter>>,
+  ): Promise<RankedRow<TEntity>[]> {
+    const { where, match, relevance, after, limit } = request;
     const sorts = sortsOf(this.table, searchOrder(), after, (key) =>
       key === SEARCH_RELEVANCE_KEY ? relevance : undefined,
     );
 
     const scoped = and(
       where && this.where(where),
-      sql`${searchVector} @@ ${tsquery}`,
+      match,
       after === undefined ? undefined : keysetAfter(sorts),
     );
 
     const columns = getTableColumns(this.table);
     const alias = relevanceAlias(columns);
+    // Sort by the projected alias so the relevance score is computed once per row instead of
+    // again in ORDER BY; the keyset predicate still evaluates the expression on later pages.
+    const order = sorts.map(({ expression, direction }) => ({
+      expression: expression === relevance ? sql`${sql.identifier(alias)}` : expression,
+      direction,
+    }));
     const rows = await (this.db.select as unknown as ProjectingSelect)({
       ...columns,
-      [alias]: relevance,
+      [alias]: relevance.as(alias),
     })
       .from(this.source())
       .where(scoped)
-      .orderBy(...orderOf(sorts))
+      .orderBy(...orderOf(order))
       .limit(limit);
 
     return rows.map(({ [alias]: rank, ...entity }) => ({
@@ -317,9 +546,110 @@ function resolveSearchVector<TTable extends PgTable>(
 ): Column | SQL {
   const expression = typeof vector === "function" ? vector(table, config) : vector;
 
-  if (is(expression, Column) || is(expression, SQL)) return expression;
+  return searchExpression(expression, "search vector");
+}
 
-  throw new TypeError("search vector must be a column or a SQL expression");
+/** Resolves a request's text expression against the repository's table. */
+function resolveSearchText<TTable extends PgTable>(
+  table: TTable,
+  text: SearchText<TTable>,
+): Column | SQL {
+  const expression = typeof text === "function" ? text(table) : text;
+
+  return searchExpression(expression, "search text");
+}
+
+function searchExpression(value: unknown, name: "search vector" | "search text"): Column | SQL {
+  if (is(value, Column) || is(value, SQL)) return value;
+
+  throw new TypeError(`${name} must be a column or a SQL expression`);
+}
+
+/**
+ * Average per-token score against one text target. A token that occurs literally scores one;
+ * only a fuzzy match pays for `word_similarity`.
+ * Useful primarily as a fallback in case we have no weight differences between fields.
+ *
+ * @human
+ */
+function textSimilarity(tokens: readonly string[], textSql: SQL): SQL {
+  const tokenScores = tokens.map(
+    (token) =>
+      sql`case when ${literalMatch(token, textSql)} then 1::double precision else word_similarity(${token}, ${textSql})::double precision end`,
+  );
+
+  return sql`(${sql.join(tokenScores, sql` + `)}) / ${tokens.length}`;
+}
+
+/**
+ * Average per-token score weighted across ranking fields, normalized so a literal match in
+ * every field scores one. A token that occurs literally in the text scores its literal
+ * coverage across the fields; only a token matched fuzzily evaluates `word_similarity`.
+ */
+function weightedSimilarity({ tokens, parts, textSql }: WeightedSimilarityInput): SQL {
+  const scores = tokens.map((token) => weightedTokenScore({ token, parts, textSql }));
+
+  return sql`(${sql.join(scores, sql` + `)}) / (${tokens.length} * ${weightSumSql(parts)})`;
+}
+
+/** Average literal field coverage for contains matching, normalized to score 1 at full coverage. */
+function weightedLiteralSimilarity(
+  tokens: readonly string[],
+  parts: readonly SearchVectorPart[],
+): SQL {
+  const scores = tokens.map((token) => literalFieldCoverage(token, parts));
+
+  return sql`(${sql.join(scores, sql` + `)}) / (${tokens.length} * ${weightSumSql(parts)})`;
+}
+
+/** Scores one token across weighted fields: literal field coverage or fuzzy similarity. */
+function weightedTokenScore({ token, parts, textSql }: WeightedTokenScoreInput): SQL {
+  const literalCoverage = literalFieldCoverage(token, parts);
+  const fuzzyCoverage = sql.join(
+    parts.map(({ field, weight }) => {
+      const factor = weightFactorSql(weight);
+
+      return sql`word_similarity(${token}, coalesce(${field}, ''))::double precision * ${factor}`;
+    }),
+    sql` + `,
+  );
+
+  return sql`case when ${literalMatch(token, textSql)} then ${literalCoverage} else ${fuzzyCoverage} end`;
+}
+
+/** Weighted literal coverage of one token across the ranked fields. */
+function literalFieldCoverage(token: string, parts: readonly SearchVectorPart[]): SQL {
+  return sql.join(
+    parts.map(({ field, weight }) => {
+      const literal = literalMatch(token, sql`coalesce(${field}, '')`);
+
+      return sql`(case when ${literal} then 1::double precision else 0::double precision end) * ${weightFactorSql(weight)}`;
+    }),
+    sql` + `,
+  );
+}
+
+/** Sum of the ranking field factors, as a parenthesized SQL expression. */
+function weightSumSql(parts: readonly SearchVectorPart[]): SQL {
+  return sql`(${sql.join(
+    parts.map(({ weight }) => weightFactorSql(weight)),
+    sql` + `,
+  )})`;
+}
+
+/** SQL literal for a field weight factor in ranking expressions. */
+function weightFactorSql(weight: SearchVectorPart["weight"]): SQL {
+  return sql.raw(String(searchWeightFactor(weight)));
+}
+
+/** Matches a token by literal substring or `pg_trgm` word similarity. */
+function tokenMatch(token: string, textSql: SQL): SQL {
+  return sql`(${literalMatch(token, textSql)} or ${token} <% ${textSql})`;
+}
+
+/** Case-insensitive substring condition shared by contains matching and fuzzy's literal shortcut. */
+function literalMatch(token: string, expression: SQL): SQL {
+  return sql`${expression} ilike '%' || ${token} || '%'`;
 }
 
 /** Validates decoded cursor values before they enter search predicates. */

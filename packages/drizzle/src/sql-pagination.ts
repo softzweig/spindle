@@ -49,7 +49,7 @@ export interface PageQuery extends PromiseLike<PageRow[]> {
  * would make the shared shape stricter than the databases this package drives actually
  * are.
  */
-export type ProjectingSelect = (projection: Record<string, SQL | Column>) => {
+export type ProjectingSelect = (projection: Record<string, SQL | SQL.Aliased | Column>) => {
   from(table: Table): PageQuery;
 };
 
