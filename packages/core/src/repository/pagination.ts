@@ -38,6 +38,12 @@ export type SortKey<TEntity extends Entity> = Readonly<{
 /** An order a page can be walked in. Total, because `id` is part of it. */
 export type ResolvedOrder<TEntity extends Entity> = readonly SortKey<TEntity>[];
 
+/** One key of a logical page order: the identifier a cursor records and its direction. */
+export type LogicalSortKey = Readonly<{ key: PropertyKey; direction: SortDirection }>;
+
+/** A logical page order, most significant key first. */
+export type LogicalOrder = readonly LogicalSortKey[];
+
 /** One page request: its size, where it resumes, what it matches and how it is ordered. */
 export type PageRequest<TEntity extends Entity, TFilter> = Readonly<{
   /** Maximum number of items the page may hold; a positive integer. */
@@ -162,10 +168,7 @@ export function resolveOrder<TEntity extends Entity>(
  * The token carries the order it was read in, so a cursor replayed against a different
  * `orderBy` is rejected instead of resuming at a place that means something else.
  */
-export function encodeCursor(
-  order: readonly Readonly<{ key: PropertyKey; direction: SortDirection }>[],
-  values: readonly unknown[],
-): string {
+export function encodeCursor(order: LogicalOrder, values: readonly unknown[]): string {
   const payload = JSON.stringify({
     o: order.map(({ key, direction }) => [String(key), direction]),
     v: values.map(encodeCursorValue),

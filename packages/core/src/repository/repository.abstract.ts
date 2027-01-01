@@ -3,10 +3,10 @@ import {
   decodeCursor,
   encodeCursor,
   type FetchPageRequest,
+  type LogicalOrder,
   type OrderBy,
   type Page,
   type PageRequest,
-  type ResolvedOrder,
   resolveOrder,
   SpindlePaginationError,
   toPage,
@@ -21,6 +21,20 @@ import type {
   Repository,
   RepositoryContext,
 } from "./repository.js";
+
+/** What a backend hands {@link AbstractRepository.paginateRows} for one page. */
+type PaginateRowsRequest<TRow> = Readonly<{
+  /** The resolved logical order the page walks in. */
+  order: LogicalOrder;
+  /** Maximum number of items the page may hold; a positive integer. */
+  limit: number;
+  /** The opaque token of the page to continue; omitted for the first page. */
+  cursor?: string;
+  /** Fetches rows strictly after `after`, up to `limit`, which is one past the page. */
+  fetch: (after: readonly unknown[] | undefined, limit: number) => Promise<readonly TRow[]>;
+  /** Reads a row's cursor values, aligned with `order`. */
+  cursorValues: (row: TRow) => readonly unknown[];
+}>;
 
 /**
  * Base for every repository: implements the id lookups and the paging arithmetic once, so
@@ -85,24 +99,39 @@ export abstract class AbstractRepository<
    */
   async paginate(request: Readonly<PageRequest<TEntity, TFilter>>): Promise<Page<TEntity>> {
     const { limit, cursor, where, orderBy } = request;
+    const order = resolveOrder(orderBy, this.orderBy);
+
+    return this.paginateRows({
+      order,
+      limit,
+      cursor,
+      fetch: (after, limit) => this.fetchPage({ where, order, after, limit }),
+      cursorValues: (row) => order.map(({ key }) => row[key]),
+    });
+  }
+
+  /**
+   * Slices rows a backend fetched in a logical order into a page and encodes the cursor
+   * that continues it.
+   *
+   * The row type is the backend's own, so a query that carries extra values (a search
+   * rank, say) can read them into the cursor before the caller projects its rows into
+   * entities. The cursor order carries logical identifiers only, never SQL expressions.
+   */
+  protected async paginateRows<TRow>(request: PaginateRowsRequest<TRow>): Promise<Page<TRow>> {
+    const { order, limit, cursor, fetch, cursorValues } = request;
 
     // A page of nothing is a caller mistake, and slicing by a fraction or a NaN hides it.
     if (!Number.isInteger(limit) || limit < 1) {
       throw new RangeError(`page limit must be a positive integer, got ${limit}`);
     }
 
-    const order = resolveOrder(orderBy, this.orderBy);
-    const after = cursor === undefined ? undefined : cursorValues(cursor, order);
+    const after = cursor === undefined ? undefined : resumeAfter(cursor, order);
 
     // The one row past the page is what tells a full page from the last one.
-    const rows = await this.fetchPage({ where, order, after, limit: limit + 1 });
+    const rows = await fetch(after, limit + 1);
 
-    return toPage(rows, limit, (row) =>
-      encodeCursor(
-        order,
-        order.map(({ key }) => row[key]),
-      ),
-    );
+    return toPage(rows, limit, (row) => encodeCursor(order, cursorValues(row)));
   }
 
   async patch(id: EntityId<TEntity>, patch: EntityPatch<TEntity>): Promise<TEntity> {
@@ -158,10 +187,7 @@ export abstract class AbstractRepository<
  * A token read in a different order than the one requested is a caller mistake: its values
  * point at a place that means something else in this order.
  */
-function cursorValues<TEntity extends Entity>(
-  cursor: string,
-  order: ResolvedOrder<TEntity>,
-): readonly unknown[] {
+function resumeAfter(cursor: string, order: LogicalOrder): readonly unknown[] {
   const decoded = decodeCursor(cursor);
   const sameOrder =
     decoded.order.length === order.length &&

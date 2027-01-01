@@ -8,6 +8,7 @@ import { and, between, eq, gt, ilike, like, lt, or } from "../../src/filter.js";
 import { mergeJson } from "../../src/pg-core/json.js";
 import { PostgresRepository } from "../../src/pg-core/repositories.js";
 import { type AssetSizeFilter, assets, assetsDdl } from "../support/assets.js";
+import { createTableSql } from "../support/drizzle-ddl.js";
 
 /** The shared repository contract, against PGlite. */
 describeRepositoryContract("pg-core", async () => {
@@ -86,9 +87,7 @@ describe("pg-core insert defaults", () => {
   const repository = PostgresRepository.of(drizzle(client), notes);
 
   beforeAll(async () => {
-    await client.exec(
-      'create table "notes" ("id" serial primary key, "body" text not null, "created_at" timestamp not null default now())',
-    );
+    await client.exec(createTableSql(notes));
   });
 
   afterAll(async () => {
@@ -126,9 +125,6 @@ const documents = pgTable("documents", {
   extra: jsonb("extra"),
 });
 
-const documentsDdl =
-  'create table "documents" ("id" text primary key, "title" text not null, "metadata" jsonb not null, "settings" jsonb, "payload" json, "extra" jsonb)';
-
 describe("pg-core JSON merges", () => {
   const client = new PGlite();
   const repository = PostgresRepository.of(drizzle(client), documents);
@@ -150,7 +146,7 @@ describe("pg-core JSON merges", () => {
     });
 
   beforeAll(async () => {
-    await client.exec(documentsDdl);
+    await client.exec(createTableSql(documents));
   });
 
   afterAll(async () => {

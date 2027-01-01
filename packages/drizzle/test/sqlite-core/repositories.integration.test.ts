@@ -5,7 +5,8 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { describeRepositoryContract } from "../../../core/test/contract/repository.contract.js";
 import { SqliteRepository } from "../../src/sqlite-core/repositories.js";
-import { type AssetSizeFilter, assetsDdl } from "../support/assets.js";
+import type { AssetSizeFilter } from "../support/assets.js";
+import { createTableSql } from "../support/drizzle-ddl.js";
 
 const assets = sqliteTable("assets", {
   id: text("id").primaryKey(),
@@ -14,6 +15,8 @@ const assets = sqliteTable("assets", {
   note: text("note"),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull(),
 });
+
+const assetsDdl = createTableSql(assets);
 
 /** The shared repository contract, against libSQL. */
 describeRepositoryContract("sqlite-core", async () => {
@@ -47,9 +50,7 @@ describe("sqlite-core insert defaults", () => {
   const repository = SqliteRepository.of(drizzle(client), notes);
 
   beforeAll(async () => {
-    await client.execute(
-      'create table "notes" ("id" integer primary key autoincrement, "body" text not null, "created_at" integer not null default (unixepoch()))',
-    );
+    await client.execute(createTableSql(notes));
   });
 
   afterAll(() => {

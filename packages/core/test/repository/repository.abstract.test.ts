@@ -3,7 +3,9 @@ import {
   decodeCursor,
   encodeCursor,
   type FetchPageRequest,
+  type LogicalOrder,
   type OrderBy,
+  type Page,
   SpindlePaginationError,
 } from "../../src/repository/pagination.js";
 import { AbstractRepository } from "../../src/repository/repository.abstract.js";
@@ -68,6 +70,18 @@ class RecordingRepository extends AbstractRepository<User, RepositoryContext, Us
   idFilter(ids: readonly UserId[]): UserFilter {
     this.idFilterCalls.push([...ids]);
     return { id: [...ids] };
+  }
+
+  paginateCustom<TRow>(
+    request: Readonly<{
+      order: LogicalOrder;
+      limit: number;
+      cursor?: string;
+      fetch: (after: readonly unknown[] | undefined, limit: number) => Promise<readonly TRow[]>;
+      cursorValues: (row: TRow) => readonly unknown[];
+    }>,
+  ): Promise<Page<TRow>> {
+    return this.paginateRows(request);
   }
 }
 
@@ -343,6 +357,33 @@ describe("AbstractRepository paginate", () => {
     await expect(repository.paginate({ limit: -1 })).rejects.toThrow(RangeError);
     await expect(repository.paginate({ limit: 2.5 })).rejects.toThrow(RangeError);
     expect(repository.fetchPageCalls).toEqual([]);
+  });
+
+  it("paginates arbitrary rows in a logical order before they are projected", async () => {
+    const repository = createRepository();
+    const rows = [
+      { user: ada, relevance: 0.9 },
+      { user: grace, relevance: 0.4 },
+    ];
+    const fetched: Array<Readonly<{ after: readonly unknown[] | undefined; limit: number }>> = [];
+    const order: LogicalOrder = [
+      { key: "$search.relevance", direction: "desc" },
+      { key: "id", direction: "asc" },
+    ];
+
+    const page = await repository.paginateCustom({
+      order,
+      limit: 1,
+      fetch: async (after, limit) => {
+        fetched.push({ after, limit });
+        return rows;
+      },
+      cursorValues: (row) => [row.relevance, row.user.id],
+    });
+
+    expect(fetched).toEqual([{ after: undefined, limit: 2 }]);
+    expect(page.items).toEqual([rows[0]]);
+    expect(decodeCursor(page.nextCursor ?? "")).toEqual({ order, values: [0.9, ada.id] });
   });
 });
 

@@ -8,30 +8,30 @@ import {
   type FetchPageRequest,
   type OrderBy,
   type RepositoryContext,
-  type SortDirection,
-  SpindlePaginationError,
 } from "@softzweig/spindle-core/repository";
 import { TRANSACTION_EXECUTOR } from "@softzweig/spindle-core/transactional";
 import {
   and,
-  asc,
   type Column,
-  desc,
   eq,
   getTableColumns,
-  gt,
   type InferInsertModel,
   type InferSelectModel,
   inArray,
   isNull,
-  lt,
-  or,
   type SQL,
   sql,
   type Table,
 } from "drizzle-orm";
 import { toRepositoryError } from "./errors.js";
 import { type DrizzleFilterValue, isFilterCondition } from "./filter.js";
+import {
+  keysetAfter,
+  orderOf,
+  type PageQuery,
+  type ProjectingSelect,
+  sortsOf,
+} from "./sql-pagination.js";
 
 /** A row as returned by a statement whose table type is only known generically. */
 type Row = Record<string, unknown>;
@@ -58,29 +58,6 @@ interface SelectedTable {
   where(condition: SQL | undefined): PromiseLike<Row[]>;
   limit(count: number): { where(condition: SQL | undefined): PromiseLike<Row[]> };
 }
-
-/**
- * The builder a page reads: drizzle's own, narrowed to the steps that narrow, order and
- * limit. Reached through the cast in {@link AbstractDrizzleRepository.fetchPage} so the
- * shared port stays dialect-neutral; `orderBy` is overloaded per dialect, which is why the
- * shared shape cannot name it.
- */
-interface PageQuery extends PromiseLike<Row[]> {
-  where(condition: SQL | undefined): PageQuery;
-  orderBy(...columns: (SQL | Column)[]): PageQuery;
-  limit(count: number): PageQuery;
-}
-
-/**
- * The projection form of `select`, which every dialect's builder has.
- *
- * Every dialect's `select()` takes a projection, but naming it on
- * {@link DrizzleDatabase} would make the shared shape stricter than the
- * databases this package drives actually are.
- */
-type ProjectingSelect = (projection: Record<string, SQL | Column>) => {
-  from(table: Table): { where(condition: SQL | undefined): PromiseLike<Row[]> };
-};
 
 /**
  * The slice of a drizzle database this package drives.
@@ -114,39 +91,6 @@ export interface DrizzleContext extends RepositoryContext {
   readonly [TRANSACTION_EXECUTOR]: DrizzleDatabase;
 }
 
-/** One key of a page order: the column and the direction it is walked in. */
-type SqlSort = Readonly<{
-  column: Column;
-  direction: SortDirection;
-}>;
-
-/** One key of a continued page: the column, its direction and the cursor value compared. */
-type SqlSortKey = SqlSort & Readonly<{ value: unknown }>;
-
-/**
- * The clause a keyset page narrows by: the first key past its value, or a tie on it and the
- * next key past its value, down to the last key. Comparing the keys in order keeps pages
- * from overlapping when the leading key repeats.
- */
-function keysetAfter(keys: readonly SqlSortKey[]): SQL | undefined {
-  const [key, ...rest] = keys;
-  if (!key) return undefined;
-
-  const past = key.direction === "desc" ? lt(key.column, key.value) : gt(key.column, key.value);
-  const tail = keysetAfter(rest);
-  if (!tail) return past;
-
-  const tie = and(eq(key.column, key.value), tail);
-  if (!tie) return past;
-
-  return or(past, tie) ?? past;
-}
-
-/** The columns an order is built from, most significant key first. */
-function orderOf(keys: readonly SqlSort[]): (SQL | Column)[] {
-  return keys.map(({ column, direction }) => (direction === "desc" ? desc(column) : asc(column)));
-}
-
 /** Options a drizzle repository is built with. */
 export type DrizzleRepositoryOptions<TEntity extends Entity> = Readonly<{
   /**
@@ -156,28 +100,6 @@ export type DrizzleRepositoryOptions<TEntity extends Entity> = Readonly<{
    */
   orderBy?: OrderBy<TEntity>;
 }>;
-
-/**
- * Resolves the columns of a page order, refusing a key the table has no column for, and
- * pairs each with the cursor value it is compared against; `after` is `undefined` on the
- * first page.
- */
-function sortsOf(
-  table: Table,
-  order: readonly Readonly<{ key: PropertyKey; direction: SortDirection }>[],
-  after: readonly unknown[] | undefined,
-): SqlSortKey[] {
-  const columns = getTableColumns(table) as Record<string, Column>;
-
-  return order.map(({ key, direction }, index) => {
-    const column = columns[String(key)];
-    if (!column) {
-      throw new SpindlePaginationError(`orderBy property "${String(key)}" has no column mapping`);
-    }
-
-    return { column, direction, value: after?.[index] };
-  });
-}
 
 /**
  * Base for a drizzle-backed repository.
