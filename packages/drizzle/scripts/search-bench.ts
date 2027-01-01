@@ -34,8 +34,7 @@ import {
   buildSearchText,
   buildSearchVector,
   PostgresRepository,
-  type SearchText,
-  type SearchVector,
+  type SearchField,
   type SearchWeights,
   searchTextIndex,
   searchVectorIndex,
@@ -58,8 +57,8 @@ type BenchDataset = Readonly<{
   id: string;
   table: PgTable;
   seedSql: (rows: number) => string;
-  vector: SearchVector;
-  text: SearchText;
+  vector: SearchField;
+  text: SearchField;
   weights: SearchWeights;
   scenarios: readonly BenchScenario[];
 }>;
@@ -292,25 +291,16 @@ async function timeScenario(
       await repository.search({
         where: scenario.where,
         query: scenario.query,
-        vector: dataset.vector,
-        limit: LIMIT,
-      });
-    } else if (scenario.mode === "contains") {
-      await repository.search({
-        where: scenario.where,
-        query: scenario.query,
-        text: dataset.text,
-        weights: dataset.weights,
-        mode: "contains",
+        subject: dataset.vector,
         limit: LIMIT,
       });
     } else {
       await repository.search({
         where: scenario.where,
         query: scenario.query,
-        text: dataset.text,
+        subject: dataset.text,
         weights: dataset.weights,
-        mode: "fuzzy",
+        mode: scenario.mode,
         limit: LIMIT,
       });
     }

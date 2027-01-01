@@ -10,10 +10,11 @@ import { customType, integer, pgTable, text } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pglite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  buildSearchSubject,
   buildSearchText,
   buildSearchVector,
   PostgresRepository,
-  type SearchText,
+  type SearchSubjectTarget,
   type SearchWeights,
   searchTextIndex,
   searchVectorIndex,
@@ -59,11 +60,11 @@ const indexedPlaces = pgTable(
   (t) => [
     searchVectorIndex(
       "indexed_places_search_gin",
-      buildSearchVector([t.name, t.formattedAddress, t.description]),
+      buildSearchSubject([t.name, t.formattedAddress, t.description]),
     ),
     searchVectorIndex(
       "indexed_places_english_gin",
-      buildSearchVector([t.name], { config: "english" }),
+      buildSearchSubject([t.name], { config: "english" }),
     ),
   ],
 );
@@ -103,7 +104,7 @@ const trigramPlaces = pgTable(
   (t) => [
     searchTextIndex(
       "trigram_places_search_trgm",
-      buildSearchText([t.name, t.formattedAddress, t.description]),
+      buildSearchSubject([t.name, t.formattedAddress, t.description]),
     ),
   ],
 );
@@ -161,10 +162,8 @@ describe("pg-core ranked search", () => {
   const documentsRepository = PostgresRepository.of(db, documents);
   const rankedRepository = PostgresRepository.of(db, ranked);
 
-  const vector = (t: typeof places) =>
-    buildSearchVector([t.name, t.formattedAddress, t.description]);
-  const searchText = (t: typeof places) =>
-    buildSearchText([t.name, t.formattedAddress, t.description]);
+  const subject = (t: typeof places) =>
+    buildSearchSubject([t.name, t.formattedAddress, t.description]);
 
   const seedPlace = async (overrides: Partial<PlaceRow> = {}) => {
     const row: PlaceRow = {
@@ -233,7 +232,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg",
-        vector,
+        subject,
         limit: 10,
       });
 
@@ -241,14 +240,14 @@ describe("pg-core ranked search", () => {
     });
 
     it("ranks fields by explicit weights", async () => {
-      const explicit = (t: typeof places) => buildSearchVector({ A: [t.reference], B: [t.name] });
+      const explicit = (t: typeof places) => buildSearchSubject({ A: [t.reference], B: [t.name] });
 
       await seedPlace({ id: "p_name", name: "target", reference: "other" });
       await seedPlace({ id: "p_reference", name: "other", reference: "target" });
 
       const page = await placesRepository.search({
         query: "target",
-        vector: explicit,
+        subject: explicit,
         limit: 10,
       });
 
@@ -256,13 +255,13 @@ describe("pg-core ranked search", () => {
     });
 
     it("matches every token across concatenated fields", async () => {
-      const concatenated = (t: typeof places) => buildSearchVector({ A: [t.name, t.reference] });
+      const concatenated = (t: typeof places) => buildSearchSubject({ A: [t.name, t.reference] });
       const both = await seedPlace({ id: "p_both", name: "Hamburg", reference: "Depot" });
       await seedPlace({ id: "p_partial", name: "Hamburg", reference: "Port" });
 
       const page = await placesRepository.search({
         query: "hamburg depot",
-        vector: concatenated,
+        subject: concatenated,
         limit: 10,
       });
 
@@ -279,28 +278,28 @@ describe("pg-core ranked search", () => {
 
       const prefix = await placesRepository.search({
         query: "münch",
-        vector,
+        subject,
         limit: 10,
       });
       expect(prefix.items).toEqual([munich]);
 
       const multi = await placesRepository.search({
         query: "MÜNCHEN HAUPT",
-        vector,
+        subject,
         limit: 10,
       });
       expect(multi.items).toEqual([munich]);
 
       const address = await placesRepository.search({
         query: "bäck",
-        vector,
+        subject,
         limit: 10,
       });
       expect(address.items).toEqual([munich]);
 
       const partial = await placesRepository.search({
         query: "hamburg depot",
-        vector,
+        subject,
         limit: 10,
       });
       expect(partial.items).toEqual([]);
@@ -310,7 +309,7 @@ describe("pg-core ranked search", () => {
       await seedPlace();
 
       for (const query of ["", "   ", "!!! --- ;;;", "& | ! ( ) :*"]) {
-        await expect(placesRepository.search({ query, vector, limit: 5 })).resolves.toEqual({
+        await expect(placesRepository.search({ query, subject, limit: 5 })).resolves.toEqual({
           items: [],
           nextCursor: null,
         });
@@ -324,28 +323,28 @@ describe("pg-core ranked search", () => {
 
       const orQuery = await placesRepository.search({
         query: "hamburg | port",
-        vector,
+        subject,
         limit: 10,
       });
       expect(orQuery.items).toEqual([hamburg]);
 
       const negated = await placesRepository.search({
         query: "!berlin",
-        vector,
+        subject,
         limit: 10,
       });
       expect(negated.items).toEqual([berlin]);
 
       const prefixed = await placesRepository.search({
         query: "hamburg:* & depot:*",
-        vector,
+        subject,
         limit: 10,
       });
       expect(prefixed.items).toEqual([both]);
 
       const injected = await placesRepository.search({
         query: "hamburg'; drop table places; --",
-        vector,
+        subject,
         limit: 10,
       });
       expect(injected.items).toEqual([]);
@@ -359,7 +358,7 @@ describe("pg-core ranked search", () => {
       const page = await placesRepository.search({
         where: { organizationId: "org_1" },
         query: "hamburg",
-        vector,
+        subject,
         limit: 10,
       });
 
@@ -381,7 +380,7 @@ describe("pg-core ranked search", () => {
 
           const page = await scoped.search({
             query: "hamburg",
-            vector,
+            subject,
             limit: 10,
           });
           expect(ids(page.items)).toEqual(["p_tx"]);
@@ -392,7 +391,7 @@ describe("pg-core ranked search", () => {
 
       const after = await placesRepository.search({
         query: "hamburg",
-        vector,
+        subject,
         limit: 10,
       });
       expect(after.items).toEqual([]);
@@ -405,7 +404,7 @@ describe("pg-core ranked search", () => {
 
       const first = await placesRepository.search({
         query: "hamburg depot",
-        vector,
+        subject,
         limit: 2,
       });
       expect(ids(first.items)).toEqual(["p_a", "p_b"]);
@@ -413,7 +412,7 @@ describe("pg-core ranked search", () => {
 
       const second = await placesRepository.search({
         query: "hamburg depot",
-        vector,
+        subject,
         limit: 2,
         cursor: first.nextCursor ?? undefined,
       });
@@ -428,7 +427,7 @@ describe("pg-core ranked search", () => {
 
       const byName = await placesRepository.search({
         query: "hamburg",
-        vector,
+        subject,
         orderBy: { name: "desc" },
         limit: 10,
       });
@@ -436,7 +435,7 @@ describe("pg-core ranked search", () => {
 
       const byId = await placesRepository.search({
         query: "hamburg",
-        vector,
+        subject,
         limit: 10,
       });
       expect(byId.items).toEqual([high, beta, zeta]);
@@ -449,7 +448,7 @@ describe("pg-core ranked search", () => {
 
       const first = await placesRepository.search({
         query: "hamburg",
-        vector,
+        subject,
         orderBy: { name: "desc" },
         limit: 2,
       });
@@ -458,7 +457,7 @@ describe("pg-core ranked search", () => {
 
       const second = await placesRepository.search({
         query: "hamburg",
-        vector,
+        subject,
         orderBy: { name: "desc" },
         limit: 2,
         cursor: first.nextCursor ?? undefined,
@@ -473,7 +472,7 @@ describe("pg-core ranked search", () => {
       const zeta = await seedPlace({ id: "p_z", name: "Zeta", description: "Hamburg" });
       const beta = await seedPlace({ id: "p_b", name: "Beta", description: "Hamburg" });
 
-      const page = await byName.search({ query: "hamburg", vector, limit: 10 });
+      const page = await byName.search({ query: "hamburg", subject, limit: 10 });
 
       expect(page.items).toEqual([high, zeta, beta]);
     });
@@ -487,7 +486,7 @@ describe("pg-core ranked search", () => {
 
       const all = await placesRepository.search({
         query: "hamburg depot",
-        vector,
+        subject,
         limit: 100,
       });
       const walked: string[] = [];
@@ -496,7 +495,7 @@ describe("pg-core ranked search", () => {
       for (let index = 0; index < 10; index++) {
         const page = await placesRepository.search({
           query: "hamburg depot",
-          vector,
+          subject,
           limit: 2,
           cursor,
         });
@@ -514,13 +513,13 @@ describe("pg-core ranked search", () => {
       await seedPlace({ id: "p_a" });
       await seedPlace({ id: "p_b" });
 
-      await expect(placesRepository.search({ query: "hamburg", vector, limit: 0 })).rejects.toThrow(
-        RangeError,
-      );
+      await expect(
+        placesRepository.search({ query: "hamburg", subject, limit: 0 }),
+      ).rejects.toThrow(RangeError);
       await expect(
         placesRepository.search({
           query: "hamburg",
-          vector,
+          subject,
           limit: 5,
           cursor: "not-a-token",
         }),
@@ -530,7 +529,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "hamburg",
-          vector,
+          subject,
           limit: 5,
           cursor: idCursor,
         }),
@@ -540,7 +539,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "hamburg",
-          vector,
+          subject,
           limit: 1,
           cursor: regular.nextCursor ?? undefined,
         }),
@@ -548,7 +547,7 @@ describe("pg-core ranked search", () => {
 
       const search = await placesRepository.search({
         query: "hamburg",
-        vector,
+        subject,
         limit: 1,
       });
       await expect(
@@ -560,7 +559,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "hamburg",
-          text: (t) => t.name,
+          subject: (t) => t.name,
           mode: "contains",
           limit: 1,
           cursor: search.nextCursor ?? undefined,
@@ -569,14 +568,14 @@ describe("pg-core ranked search", () => {
 
       const ordered = await placesRepository.search({
         query: "hamburg",
-        vector,
+        subject,
         orderBy: { name: "desc" },
         limit: 1,
       });
       await expect(
         placesRepository.search({
           query: "hamburg",
-          vector,
+          subject,
           limit: 1,
           cursor: ordered.nextCursor ?? undefined,
         }),
@@ -585,7 +584,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "hamburg",
-          vector,
+          subject,
           orderBy: { "$search.relevance.prefix": "asc" } as unknown as OrderBy<PlaceRow>,
           limit: 5,
         }),
@@ -603,7 +602,7 @@ describe("pg-core ranked search", () => {
         await expect(
           placesRepository.search({
             query: "hamburg",
-            vector,
+            subject,
             limit: 5,
             cursor,
           }),
@@ -627,7 +626,7 @@ describe("pg-core ranked search", () => {
 
       const page = await rankedRepository.search({
         query: "hamburg",
-        vector: (t) => buildSearchVector([t.name]),
+        subject: (t) => buildSearchSubject([t.name]),
         limit: 10,
       });
 
@@ -645,7 +644,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg depot",
-        vector: custom,
+        subject: custom,
         limit: 10,
       });
 
@@ -661,7 +660,7 @@ describe("pg-core ranked search", () => {
 
       const page = await documentsRepository.search({
         query: "hamburg",
-        vector: (t) => t.search,
+        subject: (t) => t.search,
         limit: 10,
       });
 
@@ -699,7 +698,7 @@ describe("pg-core ranked search", () => {
 
       const page = await generatedRepository.search({
         query: "hamburg",
-        vector: (t) => t.searchVector,
+        subject: (t) => t.searchVector,
         limit: 10,
       });
       expect(ids(page.items)).toEqual(["gp_name", "gp_address"]);
@@ -717,7 +716,7 @@ describe("pg-core ranked search", () => {
 
       const after = await generatedRepository.search({
         query: "hamburg",
-        vector: (t) => t.searchVector,
+        subject: (t) => t.searchVector,
         limit: 10,
       });
       expect(ids(after.items)).toEqual(["gp_address"]);
@@ -725,11 +724,11 @@ describe("pg-core ranked search", () => {
 
     it("uses simple by default and supports a custom text search configuration", async () => {
       await seedPlace({ id: "p_run", name: "run" });
-      const simpleVector = (t: typeof places) => buildSearchVector([t.name]);
+      const simpleSubject = (t: typeof places) => buildSearchSubject([t.name]);
 
       const simple = await placesRepository.search({
         query: "running",
-        vector: simpleVector,
+        subject: simpleSubject,
         limit: 10,
       });
       expect(simple.items).toEqual([]);
@@ -737,10 +736,17 @@ describe("pg-core ranked search", () => {
       const english = await placesRepository.search({
         query: "running",
         config: "english",
-        vector: (t, config) => buildSearchVector([t.name], { config }),
+        subject: (t, config) => buildSearchSubject([t.name], { config }),
         limit: 10,
       });
       expect(ids(english.items)).toEqual(["p_run"]);
+
+      const built = await placesRepository.search({
+        query: "running",
+        subject: buildSearchSubject([places.name], { config: "english" }),
+        limit: 10,
+      });
+      expect(ids(built.items)).toEqual(["p_run"]);
     });
 
     it("matches Drizzle-defined GIN expression indexes and proves eligibility with EXPLAIN", async () => {
@@ -785,11 +791,11 @@ describe("pg-core ranked search", () => {
         });
         captured.length = 0;
 
-        const simpleVector = (t: typeof indexedPlaces) =>
-          buildSearchVector([t.name, t.formattedAddress, t.description]);
+        const simpleSubject = (t: typeof indexedPlaces) =>
+          buildSearchSubject([t.name, t.formattedAddress, t.description]);
         const page = await repository.search({
           query: "hamburg depot",
-          vector: simpleVector,
+          subject: simpleSubject,
           limit: 10,
         });
         expect(page.items).toEqual([hamburg]);
@@ -798,7 +804,7 @@ describe("pg-core ranked search", () => {
         expect(searchQuery).toBeDefined();
         if (!searchQuery) throw new Error("expected a captured search query");
 
-        const simpleExpression = renderIndexExpression(simpleVector(indexedPlaces));
+        const simpleExpression = renderIndexExpression(simpleSubject(indexedPlaces).vector());
         expect(simpleExpression).not.toContain("::regconfig");
         expect(searchQuery.query).toContain(simpleExpression);
         expect(searchQuery.query).not.toContain("::regconfig");
@@ -815,7 +821,7 @@ describe("pg-core ranked search", () => {
         const englishPage = await repository.search({
           query: "running",
           config: "english",
-          vector: (t, config) => buildSearchVector([t.name], { config }),
+          subject: (t, config) => buildSearchSubject([t.name], { config }),
           limit: 10,
         });
         expect(ids(englishPage.items)).toEqual(["p_run"]);
@@ -825,7 +831,7 @@ describe("pg-core ranked search", () => {
         if (!englishQuery) throw new Error("expected a captured english search query");
 
         const englishExpression = renderIndexExpression(
-          buildSearchVector([indexedPlaces.name], { config: "english" }),
+          buildSearchSubject([indexedPlaces.name], { config: "english" }).vector(),
         );
         expect(englishQuery.query).toContain(englishExpression);
         expect(englishQuery.query).not.toContain("::regconfig");
@@ -846,12 +852,12 @@ describe("pg-core ranked search", () => {
       const other = await seedPlace({ id: "p_other", name: "Hauptdepot 43" });
       await seedPlace({ id: "p_berlin", name: "Berlin Port" });
 
-      const prefix = await placesRepository.search({ query: "depot 42", vector, limit: 10 });
+      const prefix = await placesRepository.search({ query: "depot 42", subject, limit: 10 });
       expect(prefix.items).toEqual([]);
 
       const byQuery = await placesRepository.search({
         query: "depot 42",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -859,7 +865,7 @@ describe("pg-core ranked search", () => {
 
       const byNumber = await placesRepository.search({
         query: "42",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -867,7 +873,7 @@ describe("pg-core ranked search", () => {
 
       const otherNumber = await placesRepository.search({
         query: "43",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -875,7 +881,7 @@ describe("pg-core ranked search", () => {
 
       const infix = await placesRepository.search({
         query: "hauptde",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -888,7 +894,7 @@ describe("pg-core ranked search", () => {
 
       const literal = await placesRepository.search({
         query: "stoffunion",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -896,7 +902,7 @@ describe("pg-core ranked search", () => {
 
       const typo = await placesRepository.search({
         query: "Baustofunion",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -904,21 +910,21 @@ describe("pg-core ranked search", () => {
 
       const fuzzy = await placesRepository.search({
         query: "Baustofunion",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
       expect(fuzzy.items).toEqual([baustoff]);
     });
 
-    it("ranks fields by implicit buildSearchText weights", async () => {
+    it("ranks fields by the subject's implicit weights", async () => {
       await seedPlace({ id: "p_desc", name: "Other", description: "Hamburg" });
       await seedPlace({ id: "p_addr", name: "Other", formattedAddress: "Hamburg" });
       await seedPlace({ id: "p_name", name: "Hamburg" });
 
       const page = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -926,13 +932,13 @@ describe("pg-core ranked search", () => {
       expect(ids(page.items)).toEqual(["p_name", "p_addr", "p_desc"]);
     });
 
-    it("ranks fields by explicit buildSearchText and request weights", async () => {
+    it("ranks fields by explicit subject and request weights", async () => {
       await seedPlace({ id: "p_a_name", name: "Hamburg" });
       await seedPlace({ id: "p_z_desc", name: "Other", description: "Hamburg" });
 
       const byDescription = await placesRepository.search({
         query: "hamburg",
-        text: (t) => buildSearchText({ A: [t.description], C: [t.name] }),
+        subject: (t) => buildSearchSubject({ A: [t.description], C: [t.name] }),
         mode: "contains",
         limit: 10,
       });
@@ -940,7 +946,7 @@ describe("pg-core ranked search", () => {
 
       const byRequestWeights = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         weights: (t) => ({ A: [t.description], B: [t.name] }),
         mode: "contains",
         limit: 10,
@@ -953,12 +959,12 @@ describe("pg-core ranked search", () => {
       await seedPlace({ id: "p_b", name: "Other", formattedAddress: "target" });
       await seedPlace({ id: "p_c", name: "Other", reference: "target" });
       await seedPlace({ id: "p_d", name: "target" });
-      const fourFieldText = (t: typeof places) =>
-        buildSearchText([t.name, t.reference, t.formattedAddress, t.description]);
+      const fourFieldSubject = (t: typeof places) =>
+        buildSearchSubject([t.name, t.reference, t.formattedAddress, t.description]);
 
       const page = await placesRepository.search({
         query: "target",
-        text: fourFieldText,
+        subject: fourFieldSubject,
         mode: "contains",
         limit: 10,
       });
@@ -973,7 +979,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "target",
-        text: (t) => buildSearchText({ A: [t.name, t.reference], C: [t.description] }),
+        subject: (t) => buildSearchSubject({ A: [t.name, t.reference], C: [t.description] }),
         mode: "contains",
         limit: 10,
       });
@@ -988,7 +994,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg depot",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1002,7 +1008,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1016,7 +1022,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "depot 42",
-        text: searchText,
+        subject,
         weights: (t) => ({ D: [t.description] }),
         mode: "contains",
         limit: 10,
@@ -1030,7 +1036,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         weights: (t) => ({ A: [t.reference] }),
         mode: "contains",
         limit: 10,
@@ -1047,7 +1053,7 @@ describe("pg-core ranked search", () => {
 
       const byColumn = await placesRepository.search({
         query: "depot",
-        text: places.name,
+        subject: places.name,
         mode: "contains",
         limit: 10,
       });
@@ -1055,7 +1061,7 @@ describe("pg-core ranked search", () => {
 
       const byCallback = await placesRepository.search({
         query: "42",
-        text: (t) => t.description,
+        subject: (t) => t.description,
         mode: "contains",
         limit: 10,
       });
@@ -1063,7 +1069,7 @@ describe("pg-core ranked search", () => {
 
       const plainCustom = await placesRepository.search({
         query: "depot 42",
-        text: custom,
+        subject: custom,
         mode: "contains",
         limit: 10,
       });
@@ -1071,7 +1077,7 @@ describe("pg-core ranked search", () => {
 
       const weightedCustom = await placesRepository.search({
         query: "depot",
-        text: custom,
+        subject: custom,
         weights: (t) => ({ A: [t.description], C: [t.name] }),
         mode: "contains",
         limit: 10,
@@ -1080,7 +1086,7 @@ describe("pg-core ranked search", () => {
 
       const staticWeights = await placesRepository.search({
         query: "depot",
-        text: custom,
+        subject: custom,
         weights: { A: [places.description], B: [places.name] },
         mode: "contains",
         limit: 10,
@@ -1089,7 +1095,7 @@ describe("pg-core ranked search", () => {
 
       const arrayWeights = await placesRepository.search({
         query: "depot",
-        text: custom,
+        subject: custom,
         weights: [places.description, places.name],
         mode: "contains",
         limit: 10,
@@ -1098,7 +1104,7 @@ describe("pg-core ranked search", () => {
 
       const expressionWeights = await placesRepository.search({
         query: "depot",
-        text: custom,
+        subject: custom,
         weights: (t) => ({ A: [sql`lower(${t.description})`] }),
         mode: "contains",
         limit: 10,
@@ -1116,7 +1122,7 @@ describe("pg-core ranked search", () => {
 
       const single = await placesRepository.search({
         query: "münch",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1124,7 +1130,7 @@ describe("pg-core ranked search", () => {
 
       const multi = await placesRepository.search({
         query: "MÜNCHEN HAUPT",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1132,7 +1138,7 @@ describe("pg-core ranked search", () => {
 
       const address = await placesRepository.search({
         query: "bäck",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1140,7 +1146,7 @@ describe("pg-core ranked search", () => {
 
       const decomposed = await placesRepository.search({
         query: "Mu\u0308nchen",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1148,7 +1154,7 @@ describe("pg-core ranked search", () => {
 
       const punctuated = await placesRepository.search({
         query: "münchen-hauptbahnhof",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1156,7 +1162,7 @@ describe("pg-core ranked search", () => {
 
       const repeated = await placesRepository.search({
         query: "  münchen   münchen  ",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1164,7 +1170,7 @@ describe("pg-core ranked search", () => {
 
       const shortToken = await placesRepository.search({
         query: "mü",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1178,7 +1184,7 @@ describe("pg-core ranked search", () => {
 
       const wildcard = await placesRepository.search({
         query: "100%",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "contains",
         limit: 10,
       });
@@ -1186,7 +1192,7 @@ describe("pg-core ranked search", () => {
 
       const operators = await placesRepository.search({
         query: "hamburg | depot",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1195,7 +1201,7 @@ describe("pg-core ranked search", () => {
 
       const injected = await placesRepository.search({
         query: "hamburg'; drop table places; --",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1214,7 +1220,7 @@ describe("pg-core ranked search", () => {
       const page = await placesRepository.search({
         where: { organizationId: "org_1" },
         query: "depot 42",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1237,7 +1243,7 @@ describe("pg-core ranked search", () => {
 
           const page = await scoped.search({
             query: "depot 42",
-            text: searchText,
+            subject,
             mode: "contains",
             limit: 10,
           });
@@ -1249,7 +1255,7 @@ describe("pg-core ranked search", () => {
 
       const after = await placesRepository.search({
         query: "depot 42",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 10,
       });
@@ -1260,11 +1266,11 @@ describe("pg-core ranked search", () => {
       await seedPlace({ id: "p_c" });
       await seedPlace({ id: "p_a" });
       await seedPlace({ id: "p_b" });
-      const constantText = (t: typeof places) => t.name;
+      const nameColumn = (t: typeof places) => t.name;
 
       const first = await placesRepository.search({
         query: "hamburg",
-        text: constantText,
+        subject: nameColumn,
         mode: "contains",
         limit: 2,
       });
@@ -1273,7 +1279,7 @@ describe("pg-core ranked search", () => {
 
       const second = await placesRepository.search({
         query: "hamburg",
-        text: constantText,
+        subject: nameColumn,
         mode: "contains",
         limit: 2,
         cursor: first.nextCursor ?? undefined,
@@ -1289,7 +1295,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         orderBy: { name: "desc" },
         mode: "contains",
         limit: 10,
@@ -1307,7 +1313,7 @@ describe("pg-core ranked search", () => {
 
       const all = await placesRepository.search({
         query: "hamburg depot",
-        text: searchText,
+        subject,
         mode: "contains",
         limit: 100,
       });
@@ -1317,7 +1323,7 @@ describe("pg-core ranked search", () => {
       for (let index = 0; index < 10; index++) {
         const page = await placesRepository.search({
           query: "hamburg depot",
-          text: searchText,
+          subject,
           mode: "contains",
           limit: 2,
           cursor,
@@ -1342,8 +1348,8 @@ describe("pg-core ranked search", () => {
         },
       });
       const repository = PostgresRepository.of(loggedDb, trigramPlaces);
-      const text = (t: typeof trigramPlaces) =>
-        buildSearchText([t.name, t.formattedAddress, t.description]);
+      const trigramSubject = (t: typeof trigramPlaces) =>
+        buildSearchSubject([t.name, t.formattedAddress, t.description]);
 
       await repository.insert({
         id: "p_baustoff",
@@ -1357,7 +1363,7 @@ describe("pg-core ranked search", () => {
 
       const page = await repository.search({
         query: "stoffunion 42",
-        text,
+        subject: trigramSubject,
         mode: "contains",
         limit: 10,
       });
@@ -1366,18 +1372,20 @@ describe("pg-core ranked search", () => {
       const searchQuery = captured.find(({ query }) => query.includes("ilike"));
       expect(searchQuery).toBeDefined();
       if (!searchQuery) throw new Error("expected a captured contains search query");
-      expect(searchQuery.query).toContain(renderIndexExpression(text(trigramPlaces)));
+      expect(searchQuery.query).toContain(
+        renderIndexExpression(trigramSubject(trigramPlaces).text()),
+      );
       expect(searchQuery.query).not.toContain("word_similarity");
       expect(
         await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
       ).toContain("trigram_places_search_trgm");
 
       captured.length = 0;
-      const weightedText = (t: typeof trigramPlaces) =>
-        buildSearchText({ A: [t.name], B: [t.formattedAddress], C: [t.description] });
+      const weightedSubject = (t: typeof trigramPlaces) =>
+        buildSearchSubject({ A: [t.name], B: [t.formattedAddress], C: [t.description] });
       const weightedPage = await repository.search({
         query: "stoffunion 42",
-        text: weightedText,
+        subject: weightedSubject,
         mode: "contains",
         limit: 10,
       });
@@ -1422,7 +1430,7 @@ describe("pg-core ranked search", () => {
 
       const page = await repository.search({
         query: "baustoffunion",
-        text: (t) => t.searchText,
+        subject: (t) => t.searchText,
         weights: (t) => ({ A: [t.description], C: [t.name] }),
         mode: "contains",
         limit: 10,
@@ -1440,17 +1448,17 @@ describe("pg-core ranked search", () => {
       ).toContain("generated_text_places_search_trgm");
     });
 
-    it("rejects invalid limits, cursors, contains text and weights", async () => {
+    it("rejects invalid limits, cursors, contains subjects and weights", async () => {
       await seedPlace({ id: "p_a" });
-      const text = (t: typeof places) => t.name;
+      const name = (t: typeof places) => t.name;
 
       await expect(
-        placesRepository.search({ query: "hamburg", text, mode: "contains", limit: 0 }),
+        placesRepository.search({ query: "hamburg", subject: name, mode: "contains", limit: 0 }),
       ).rejects.toThrow(RangeError);
       await expect(
         placesRepository.search({
           query: "hamburg",
-          text,
+          subject: name,
           mode: "contains",
           limit: 5,
           cursor: "not-a-token",
@@ -1459,7 +1467,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "hamburg",
-          text: "not an expression" as unknown as SearchText<typeof places>,
+          subject: "not an expression" as unknown as SearchSubjectTarget<typeof places>,
           mode: "contains",
           limit: 5,
         }),
@@ -1469,7 +1477,7 @@ describe("pg-core ranked search", () => {
         await expect(
           placesRepository.search({
             query: "hamburg",
-            text,
+            subject: name,
             weights: weights as unknown as SearchWeights<typeof places>,
             mode: "contains",
             limit: 5,
@@ -1480,7 +1488,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "hamburg",
-          text,
+          subject: name,
           weights: [
             places.name,
             places.reference,
@@ -1497,7 +1505,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "hamburg",
-          text,
+          subject: name,
           mode: "contains",
           limit: 5,
           cursor: idCursor,
@@ -1507,7 +1515,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "hamburg",
-          text,
+          subject: name,
           mode: "unknown" as "contains",
           limit: 5,
         }),
@@ -1520,13 +1528,13 @@ describe("pg-core ranked search", () => {
       const baustoff = await seedPlace({ id: "p_baustoff", name: "Baustoffunion Hamburg" });
       await seedPlace({ id: "p_other", name: "Berlin Port" });
 
-      const prefix = await placesRepository.search({ query: "union", vector, limit: 10 });
+      const prefix = await placesRepository.search({ query: "union", subject, limit: 10 });
       expect(prefix.items).toEqual([]);
 
       for (const query of ["union", "UNION", "UnIoN", "stoffunion", "unio"]) {
         const page = await placesRepository.search({
           query,
-          text: (t) => t.name,
+          subject: (t) => t.name,
           mode: "fuzzy",
           limit: 10,
         });
@@ -1542,7 +1550,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "union",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1556,7 +1564,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "Baustoffunion",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1570,7 +1578,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "baustoffunion hamburg",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1578,14 +1586,14 @@ describe("pg-core ranked search", () => {
       expect(ids(page.items)).toEqual(["p_z_literal", "p_a_typo"]);
     });
 
-    it("ranks fields by implicit buildSearchText weights", async () => {
+    it("ranks fields by the subject's implicit weights", async () => {
       await seedPlace({ id: "p_desc", name: "Other", description: "Hamburg" });
       await seedPlace({ id: "p_addr", name: "Other", formattedAddress: "Hamburg" });
       await seedPlace({ id: "p_name", name: "Hamburg" });
 
       const page = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1593,13 +1601,13 @@ describe("pg-core ranked search", () => {
       expect(ids(page.items)).toEqual(["p_name", "p_addr", "p_desc"]);
     });
 
-    it("ranks fields by explicit buildSearchText and request weights", async () => {
+    it("ranks fields by explicit subject and request weights", async () => {
       await seedPlace({ id: "p_a_name", name: "Hamburg" });
       await seedPlace({ id: "p_z_desc", name: "Other", description: "Hamburg" });
 
       const byDescription = await placesRepository.search({
         query: "hamburg",
-        text: (t) => buildSearchText({ A: [t.description], C: [t.name] }),
+        subject: (t) => buildSearchSubject({ A: [t.description], C: [t.name] }),
         mode: "fuzzy",
         limit: 10,
       });
@@ -1607,7 +1615,7 @@ describe("pg-core ranked search", () => {
 
       const byRequestWeights = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         weights: (t) => ({ A: [t.description], B: [t.name] }),
         mode: "fuzzy",
         limit: 10,
@@ -1620,12 +1628,12 @@ describe("pg-core ranked search", () => {
       await seedPlace({ id: "p_b", name: "Other", formattedAddress: "target" });
       await seedPlace({ id: "p_c", name: "Other", reference: "target" });
       await seedPlace({ id: "p_d", name: "target" });
-      const fourFieldText = (t: typeof places) =>
-        buildSearchText([t.name, t.reference, t.formattedAddress, t.description]);
+      const fourFieldSubject = (t: typeof places) =>
+        buildSearchSubject([t.name, t.reference, t.formattedAddress, t.description]);
 
       const page = await placesRepository.search({
         query: "target",
-        text: fourFieldText,
+        subject: fourFieldSubject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1640,7 +1648,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "target",
-        text: (t) => buildSearchText({ A: [t.name, t.reference], C: [t.description] }),
+        subject: (t) => buildSearchSubject({ A: [t.name, t.reference], C: [t.description] }),
         mode: "fuzzy",
         limit: 10,
       });
@@ -1654,7 +1662,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "Baustofunion",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1668,7 +1676,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "Baustoffunion",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1683,7 +1691,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg depot",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1697,7 +1705,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         weights: (t) => ({ D: [t.description] }),
         mode: "fuzzy",
         limit: 10,
@@ -1712,7 +1720,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1725,7 +1733,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         weights: (t) => ({ A: [t.reference] }),
         mode: "fuzzy",
         limit: 10,
@@ -1740,7 +1748,7 @@ describe("pg-core ranked search", () => {
 
       const staticWeights = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         weights: { A: [places.description], B: [places.name] },
         mode: "fuzzy",
         limit: 10,
@@ -1749,7 +1757,7 @@ describe("pg-core ranked search", () => {
 
       const arrayWeights = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         weights: [places.description, places.name],
         mode: "fuzzy",
         limit: 10,
@@ -1758,7 +1766,7 @@ describe("pg-core ranked search", () => {
 
       const expressionWeights = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         weights: (t) => ({ A: [sql`lower(${t.description})`] }),
         mode: "fuzzy",
         limit: 10,
@@ -1766,7 +1774,7 @@ describe("pg-core ranked search", () => {
       expect(ids(expressionWeights.items)).toEqual(["p_b", "p_a"]);
     });
 
-    it("matches every fuzzy token and accepts SQL, column and builder text expressions", async () => {
+    it("matches every fuzzy token and accepts SQL, column and subject targets", async () => {
       const combined = await seedPlace({
         id: "p_combined",
         name: "Baustoffunion",
@@ -1774,11 +1782,11 @@ describe("pg-core ranked search", () => {
       });
       await seedPlace({ id: "p_partial", name: "Baustoffunion", description: "Berlin Port" });
       await seedPlace({ id: "p_empty", name: "Other", description: null });
-      const combinedText = (t: typeof places) => buildSearchText([t.name, t.description]);
+      const combinedSubject = (t: typeof places) => buildSearchSubject([t.name, t.description]);
 
       const both = await placesRepository.search({
         query: "union depot",
-        text: combinedText,
+        subject: combinedSubject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1786,7 +1794,7 @@ describe("pg-core ranked search", () => {
 
       const missing = await placesRepository.search({
         query: "union münchen",
-        text: combinedText,
+        subject: combinedSubject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1794,7 +1802,7 @@ describe("pg-core ranked search", () => {
 
       const byColumn = await placesRepository.search({
         query: "depot",
-        text: places.description,
+        subject: places.description,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1802,7 +1810,7 @@ describe("pg-core ranked search", () => {
 
       const byCallback = await placesRepository.search({
         query: "union",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1817,7 +1825,7 @@ describe("pg-core ranked search", () => {
 
       const plain = await placesRepository.search({
         query: "hamburg",
-        text: custom,
+        subject: custom,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1825,7 +1833,7 @@ describe("pg-core ranked search", () => {
 
       const weighted = await placesRepository.search({
         query: "hamburg",
-        text: custom,
+        subject: custom,
         weights: (t) => ({ A: [t.description], C: [t.name] }),
         mode: "fuzzy",
         limit: 10,
@@ -1839,7 +1847,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "Baustofunion",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1853,7 +1861,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "Baustofunion Hambur",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1868,7 +1876,7 @@ describe("pg-core ranked search", () => {
       for (const query of ["un", "un de", "a b c"]) {
         const page = await placesRepository.search({
           query,
-          text: (t) => t.name,
+          subject: (t) => t.name,
           mode: "fuzzy",
           limit: 10,
         });
@@ -1877,7 +1885,7 @@ describe("pg-core ranked search", () => {
 
       const mixed = await placesRepository.search({
         query: "un depot",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1885,7 +1893,7 @@ describe("pg-core ranked search", () => {
 
       const threeChars = await placesRepository.search({
         query: "ham",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1902,7 +1910,7 @@ describe("pg-core ranked search", () => {
 
       const single = await placesRepository.search({
         query: "münch",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1910,7 +1918,7 @@ describe("pg-core ranked search", () => {
 
       const multi = await placesRepository.search({
         query: "MÜNCHEN HAUPT",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1918,7 +1926,7 @@ describe("pg-core ranked search", () => {
 
       const address = await placesRepository.search({
         query: "bäck",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1926,7 +1934,7 @@ describe("pg-core ranked search", () => {
 
       const partial = await placesRepository.search({
         query: "hamburg depot",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1934,7 +1942,7 @@ describe("pg-core ranked search", () => {
 
       const decomposed = await placesRepository.search({
         query: "Mu\u0308nchen",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1942,7 +1950,7 @@ describe("pg-core ranked search", () => {
 
       const shortOnly = await placesRepository.search({
         query: "mü",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1950,7 +1958,7 @@ describe("pg-core ranked search", () => {
 
       const threeChars = await placesRepository.search({
         query: "mün",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1968,7 +1976,7 @@ describe("pg-core ranked search", () => {
       const page = await placesRepository.search({
         where: { organizationId: "org_1" },
         query: "union",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -1991,7 +1999,7 @@ describe("pg-core ranked search", () => {
 
           const page = await scoped.search({
             query: "hamburg",
-            text: searchText,
+            subject,
             mode: "fuzzy",
             limit: 10,
           });
@@ -2003,7 +2011,7 @@ describe("pg-core ranked search", () => {
 
       const after = await placesRepository.search({
         query: "hamburg",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2017,7 +2025,7 @@ describe("pg-core ranked search", () => {
 
       const first = await placesRepository.search({
         query: "hamburg depot",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 2,
       });
@@ -2026,7 +2034,7 @@ describe("pg-core ranked search", () => {
 
       const second = await placesRepository.search({
         query: "hamburg depot",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 2,
         cursor: first.nextCursor ?? undefined,
@@ -2042,7 +2050,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "hamburg",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         orderBy: { name: "desc" },
         mode: "fuzzy",
         limit: 10,
@@ -2060,7 +2068,7 @@ describe("pg-core ranked search", () => {
 
       const all = await placesRepository.search({
         query: "hamburg depot",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 100,
       });
@@ -2070,7 +2078,7 @@ describe("pg-core ranked search", () => {
       for (let index = 0; index < 10; index++) {
         const page = await placesRepository.search({
           query: "hamburg depot",
-          text: searchText,
+          subject,
           mode: "fuzzy",
           limit: 2,
           cursor,
@@ -2087,7 +2095,7 @@ describe("pg-core ranked search", () => {
 
     it("returns an empty page when no row matches", async () => {
       await expect(
-        placesRepository.search({ query: "hamburg", text: searchText, mode: "fuzzy", limit: 10 }),
+        placesRepository.search({ query: "hamburg", subject, mode: "fuzzy", limit: 10 }),
       ).resolves.toEqual({ items: [], nextCursor: null });
     });
 
@@ -2098,7 +2106,7 @@ describe("pg-core ranked search", () => {
         await expect(
           placesRepository.search({
             query,
-            text: searchText,
+            subject,
             mode: "fuzzy",
             limit: 5,
           }),
@@ -2112,7 +2120,7 @@ describe("pg-core ranked search", () => {
 
       const page = await placesRepository.search({
         query: "100%",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2127,7 +2135,7 @@ describe("pg-core ranked search", () => {
 
       const orQuery = await placesRepository.search({
         query: "hamburg | port",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2135,7 +2143,7 @@ describe("pg-core ranked search", () => {
 
       const negated = await placesRepository.search({
         query: "!berlin",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2143,7 +2151,7 @@ describe("pg-core ranked search", () => {
 
       const prefixed = await placesRepository.search({
         query: "hamburg:* & depot:*",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2151,7 +2159,7 @@ describe("pg-core ranked search", () => {
 
       const injected = await placesRepository.search({
         query: "hamburg'; drop table places; --",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2165,7 +2173,7 @@ describe("pg-core ranked search", () => {
 
       const punctuated = await placesRepository.search({
         query: "hamburg-depot",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2173,7 +2181,7 @@ describe("pg-core ranked search", () => {
 
       const possessive = await placesRepository.search({
         query: "Hamburg's Depot",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2181,7 +2189,7 @@ describe("pg-core ranked search", () => {
 
       const repeated = await placesRepository.search({
         query: "  hamburg   hamburg   depot  ",
-        text: searchText,
+        subject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2198,8 +2206,8 @@ describe("pg-core ranked search", () => {
         },
       });
       const repository = PostgresRepository.of(loggedDb, trigramPlaces);
-      const text = (t: typeof trigramPlaces) =>
-        buildSearchText([t.name, t.formattedAddress, t.description]);
+      const trigramSubject = (t: typeof trigramPlaces) =>
+        buildSearchSubject([t.name, t.formattedAddress, t.description]);
 
       await repository.insert({
         id: "p_baustoff",
@@ -2213,7 +2221,7 @@ describe("pg-core ranked search", () => {
 
       const page = await repository.search({
         query: "union",
-        text,
+        subject: trigramSubject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2222,17 +2230,19 @@ describe("pg-core ranked search", () => {
       const searchQuery = captured.find(({ query }) => query.includes("word_similarity"));
       expect(searchQuery).toBeDefined();
       if (!searchQuery) throw new Error("expected a captured fuzzy search query");
-      expect(searchQuery.query).toContain(renderIndexExpression(text(trigramPlaces)));
+      expect(searchQuery.query).toContain(
+        renderIndexExpression(trigramSubject(trigramPlaces).text()),
+      );
       expect(
         await explainWithSequentialScanDisabled(client, searchQuery.query, searchQuery.params),
       ).toContain("trigram_places_search_trgm");
 
       captured.length = 0;
-      const weightedText = (t: typeof trigramPlaces) =>
-        buildSearchText({ A: [t.name], B: [t.formattedAddress], C: [t.description] });
+      const weightedSubject = (t: typeof trigramPlaces) =>
+        buildSearchSubject({ A: [t.name], B: [t.formattedAddress], C: [t.description] });
       const weightedPage = await repository.search({
         query: "union",
-        text: weightedText,
+        subject: weightedSubject,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2277,7 +2287,7 @@ describe("pg-core ranked search", () => {
 
       const page = await repository.search({
         query: "Baustofunion",
-        text: (t) => t.searchText,
+        subject: (t) => t.searchText,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2320,7 +2330,7 @@ describe("pg-core ranked search", () => {
 
       const page = await repository.search({
         query: "baustoffunion",
-        text: (t) => t.searchText,
+        subject: (t) => t.searchText,
         weights: (t) => ({ A: [t.description], C: [t.name] }),
         mode: "fuzzy",
         limit: 10,
@@ -2337,18 +2347,18 @@ describe("pg-core ranked search", () => {
       ).toContain("generated_text_places_search_trgm");
     });
 
-    it("rejects invalid limits, malformed cursors, incompatible orders and bad relevance and invalid fuzzy text", async () => {
+    it("rejects invalid limits, malformed cursors, incompatible orders, bad relevance and invalid fuzzy subjects", async () => {
       await seedPlace({ id: "p_a" });
       await seedPlace({ id: "p_b" });
-      const text = (t: typeof places) => t.name;
+      const name = (t: typeof places) => t.name;
 
       await expect(
-        placesRepository.search({ query: "union", text, mode: "fuzzy", limit: 0 }),
+        placesRepository.search({ query: "union", subject: name, mode: "fuzzy", limit: 0 }),
       ).rejects.toThrow(RangeError);
       await expect(
         placesRepository.search({
           query: "union",
-          text,
+          subject: name,
           mode: "fuzzy",
           limit: 5,
           cursor: "not-a-token",
@@ -2359,7 +2369,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "union",
-          text,
+          subject: name,
           mode: "fuzzy",
           limit: 5,
           cursor: idCursor,
@@ -2370,7 +2380,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "union",
-          text,
+          subject: name,
           mode: "fuzzy",
           limit: 1,
           cursor: regular.nextCursor ?? undefined,
@@ -2387,14 +2397,20 @@ describe("pg-core ranked search", () => {
         });
 
         await expect(
-          placesRepository.search({ query: "union", text, mode: "fuzzy", limit: 5, cursor }),
+          placesRepository.search({
+            query: "union",
+            subject: name,
+            mode: "fuzzy",
+            limit: 5,
+            cursor,
+          }),
         ).rejects.toThrow(SpindlePaginationError);
       }
 
       await expect(
         placesRepository.search({
           query: "union",
-          text: "not an expression" as unknown as SearchText<typeof places>,
+          subject: "not an expression" as unknown as SearchSubjectTarget<typeof places>,
           mode: "fuzzy",
           limit: 5,
         }),
@@ -2404,7 +2420,7 @@ describe("pg-core ranked search", () => {
         await expect(
           placesRepository.search({
             query: "union",
-            text,
+            subject: name,
             weights: weights as unknown as SearchWeights<typeof places>,
             mode: "fuzzy",
             limit: 5,
@@ -2415,7 +2431,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "union",
-          text,
+          subject: name,
           weights: [
             places.name,
             places.reference,
@@ -2431,7 +2447,7 @@ describe("pg-core ranked search", () => {
       await expect(
         placesRepository.search({
           query: "union",
-          text,
+          subject: name,
           mode: "unknown" as "fuzzy",
           limit: 5,
         }),
@@ -2454,7 +2470,7 @@ describe("pg-core ranked search", () => {
 
       const page = await rankedRepository.search({
         query: "hamburg",
-        text: (t) => t.name,
+        subject: (t) => t.name,
         mode: "fuzzy",
         limit: 10,
       });
@@ -2464,5 +2480,34 @@ describe("pg-core ranked search", () => {
         { id: "r_2", name: "Hamburg Depot", rank: 2, relevance: 9 },
       ]);
     });
+  });
+
+  it("reuses one subject across prefix, contains and fuzzy searches", async () => {
+    await seedPlace({ id: "p_depot", name: "Hauptdepot 42" });
+    await seedPlace({ id: "p_other", name: "Berlin Port" });
+    const reused = buildSearchSubject([places.name, places.formattedAddress, places.description]);
+
+    const prefix = await placesRepository.search({
+      query: "hauptdepot",
+      subject: reused,
+      limit: 10,
+    });
+    expect(ids(prefix.items)).toEqual(["p_depot"]);
+
+    const contains = await placesRepository.search({
+      query: "42",
+      subject: reused,
+      mode: "contains",
+      limit: 10,
+    });
+    expect(ids(contains.items)).toEqual(["p_depot"]);
+
+    const fuzzy = await placesRepository.search({
+      query: "Hauptdepott",
+      subject: reused,
+      mode: "fuzzy",
+      limit: 10,
+    });
+    expect(ids(fuzzy.items)).toEqual(["p_depot"]);
   });
 });
