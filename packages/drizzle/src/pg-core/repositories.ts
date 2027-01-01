@@ -74,6 +74,17 @@ type PostgresIdentityFilter<TTable extends PgTable> = EntityFilter<
   DrizzleFilterValue
 >;
 
+/** The ranked search modes a request selects. */
+export type SearchMode = (typeof SearchMode)[keyof typeof SearchMode];
+
+export const SearchMode = Object.freeze({
+  PREFIX: "prefix",
+  CONTAINS: "contains",
+  FUZZY: "fuzzy",
+});
+
+const SEARCH_MODES = Object.freeze(Object.values(SearchMode));
+
 /** A resolved search vector: a callback receiving the table and config, or an expression. */
 export type SearchVector<TTable extends PgTable = PgTable> =
   | Column
@@ -215,8 +226,26 @@ type RankedPageQuery<TFilter> = Readonly<{
   limit: number;
 }>;
 
-/** The logical cursor key of the relevance score; namespaced so no entity field collides. */
-const SEARCH_RELEVANCE_KEY = "$search.relevance";
+/** The logical cursor key prefix of the relevance score; namespaced so no entity field collides. */
+const SEARCH_RELEVANCE_PREFIX = "$search.relevance";
+
+/**
+ * The logical cursor key of the relevance score for one mode. Scoping the key by mode makes a
+ * cursor from another mode fail the order check instead of resuming at a meaningless score.
+ */
+const searchRelevanceKey = (mode: SearchMode): string => `${SEARCH_RELEVANCE_PREFIX}.${mode}`;
+
+/** Whether a logical order key belongs to the reserved relevance namespace. */
+const isRelevanceKey = (key: string): boolean => key.startsWith(SEARCH_RELEVANCE_PREFIX);
+
+/** The mode a search request selects; `prefix` when omitted. */
+function searchMode(mode: string | undefined): SearchMode {
+  const selected = mode ?? SearchMode.PREFIX;
+  const known = SEARCH_MODES.find((candidate) => candidate === selected);
+  if (!known) throw new TypeError(`unknown search mode "${selected}"`);
+
+  return known;
+}
 
 /**
  * The order a ranked search page walks: relevance descending first, then the requested
@@ -224,17 +253,18 @@ const SEARCH_RELEVANCE_KEY = "$search.relevance";
  * requested order only breaks ties between equal scores.
  */
 function searchOrder<TEntity extends Entity>(
+  mode: SearchMode,
   orderBy: OrderBy<TEntity> | undefined,
   fallback: OrderBy<TEntity> | undefined,
 ): LogicalOrder {
   const requested = resolveOrder(orderBy, fallback);
-  if (requested.some(({ key }) => String(key) === SEARCH_RELEVANCE_KEY)) {
+  if (requested.some(({ key }) => isRelevanceKey(String(key)))) {
     throw new SpindlePaginationError(
-      `orderBy cannot use the reserved search key "${SEARCH_RELEVANCE_KEY}"`,
+      `orderBy cannot use the reserved search key "${SEARCH_RELEVANCE_PREFIX}"`,
     );
   }
 
-  return [{ key: SEARCH_RELEVANCE_KEY, direction: "desc" }, ...requested];
+  return [{ key: searchRelevanceKey(mode), direction: "desc" }, ...requested];
 }
 
 /**
@@ -295,7 +325,8 @@ export class PostgresRepository<
    *
    * Use prefix search for long content and contains or fuzzy for short, selective fields; see
    * the README for measurements. Paging works like `paginate`: pass `limit` and the previous
-   * `cursor`, and reset the cursor when the query, filters, weights or order change.
+   * `cursor`, and reset the cursor when the query, filters, weights, mode or order change; a
+   * cursor issued for another mode or order is rejected.
    *
    * @example
    * ```ts
@@ -315,8 +346,7 @@ export class PostgresRepository<
     request: Readonly<SearchPageRequest<TEntity, TFilter, TTable>>,
   ): Promise<Page<TEntity>> {
     const { limit, cursor, where, query, orderBy } = request;
-    const requestedMode: string | undefined = request.mode;
-    const order = searchOrder(orderBy, this.orderBy);
+    const order = searchOrder(searchMode(request.mode), orderBy, this.orderBy);
 
     const page = await this.paginateRows<RankedRow<TEntity>>({
       order,
@@ -357,9 +387,6 @@ export class PostgresRepository<
               after,
               limit: fetchLimit,
             });
-
-          default:
-            throw new TypeError(`unknown search mode "${String(requestedMode)}"`);
         }
       },
       cursorValues: (row) => rankedCursorValues(row, order),
@@ -463,7 +490,7 @@ export class PostgresRepository<
   ): Promise<RankedRow<TEntity>[]> {
     const { where, order, match, relevance, after, limit } = request;
     const sorts = sortsOf(this.table, order, after, (key) =>
-      key === SEARCH_RELEVANCE_KEY ? relevance : undefined,
+      isRelevanceKey(key) ? relevance : undefined,
     );
 
     const scoped = and(

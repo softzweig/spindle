@@ -557,6 +557,15 @@ describe("pg-core ranked search", () => {
           cursor: search.nextCursor ?? undefined,
         }),
       ).rejects.toThrow(SpindlePaginationError);
+      await expect(
+        placesRepository.search({
+          query: "hamburg",
+          text: (t) => t.name,
+          mode: "contains",
+          limit: 1,
+          cursor: search.nextCursor ?? undefined,
+        }),
+      ).rejects.toThrow(SpindlePaginationError);
 
       const ordered = await placesRepository.search({
         query: "hamburg",
@@ -577,7 +586,7 @@ describe("pg-core ranked search", () => {
         placesRepository.search({
           query: "hamburg",
           vector,
-          orderBy: { "$search.relevance": "asc" } as unknown as OrderBy<PlaceRow>,
+          orderBy: { "$search.relevance.prefix": "asc" } as unknown as OrderBy<PlaceRow>,
           limit: 5,
         }),
       ).rejects.toThrow(SpindlePaginationError);
@@ -585,7 +594,7 @@ describe("pg-core ranked search", () => {
       for (const relevance of [null, "0.5", true, { $date: 1 }]) {
         const cursor = token({
           o: [
-            ["$search.relevance", "desc"],
+            ["$search.relevance.prefix", "desc"],
             ["id", "asc"],
           ],
           v: [relevance, "p_a"],
@@ -2371,7 +2380,7 @@ describe("pg-core ranked search", () => {
       for (const relevance of [null, "0.5", true, { $date: 1 }]) {
         const cursor = token({
           o: [
-            ["$search.relevance", "desc"],
+            ["$search.relevance.fuzzy", "desc"],
             ["id", "asc"],
           ],
           v: [relevance, "p_a"],

@@ -159,7 +159,8 @@ Matches are ranked with `ts_rank`, ordered by relevance descending. Relevance al
 prevails: `orderBy`, or the repository's default order when omitted, only breaks ties
 between equally relevant matches, with `id` as the final tie-breaker. The cursor carries the
 relevance score followed by the order's sort values, under a logical order that starts with
-`["$search.relevance", "desc"]`; replaying it with another `orderBy` throws
+`["$search.relevance.<mode>", "desc"]`, for example `["$search.relevance.prefix", "desc"]`;
+the key carries the mode, so replaying a token with another mode or `orderBy` throws
 `SpindlePaginationError`. As with `paginate`, callers reset the cursor when they change the
 query, filters or order. Returned entities do not gain or lose fields, including fields named
 `rank` or `relevance`, which the internal ranking stays separate from.
