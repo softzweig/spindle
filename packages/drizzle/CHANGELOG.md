@@ -1,5 +1,15 @@
 # @softzweig/spindle-drizzle
 
+## 0.8.0
+
+### Minor Changes
+
+- [#48](https://github.com/softzweig/spindle/pull/48) [`8689316`](https://github.com/softzweig/spindle/commit/8689316df7c177d543da66880ddbcbed7b106a85) Thanks [@vinznt](https://github.com/vinznt)! - Search cursors carry the search mode in their logical order: the relevance key is `$search.relevance.prefix`, `$search.relevance.contains` or `$search.relevance.fuzzy`. Replaying a cursor with another mode throws `SpindlePaginationError` instead of resuming at a score from a different scale. Prefix cursors issued before this change use the bare `$search.relevance` key and are rejected; start a fresh page when resuming after an upgrade.
+
+- [#46](https://github.com/softzweig/spindle/pull/46) [`f9bbe8c`](https://github.com/softzweig/spindle/commit/f9bbe8cf72ad7eb88a57a60e2a0812e225fe2c3a) Thanks [@vinznt](https://github.com/vinznt)! - Add `buildSearchText()`, `searchTextIndex()` and `searchVectorIndex()` GIN index helpers, and two opt-in text search modes to `PostgresRepository.search()` alongside prefix full-text search: `mode: "contains"` and `mode: "fuzzy"`. `buildSearchText()` builds a non-null concatenated text expression and takes the same implicit and explicit A to D field weights as `buildSearchVector()`; both modes accept a column, SQL expression or callback as `text` and optional `weights` ranking fields, ranking matches by the average per-token weighted field score for the fields that contain a token literally. Contains matching requires every token of any length, including short numeric tokens, to appear as a case-insensitive literal substring, and does not need the `pg_trgm` extension for matching. Fuzzy matching requires `pg_trgm`, matches tokens of at least three characters by substring or word similarity, and scores literal tokens from field coverage without evaluating `word_similarity`. Ranked searches sort by the projected relevance score, so the score is evaluated once per row. Prefix behavior, filters, cursor format and pagination are kept, and the `pg_trgm` extension remains caller-managed. Contains and fuzzy matching are intended for short fields and selective queries; the README documents the measurements behind preferring prefix search for long content.
+
+- [#48](https://github.com/softzweig/spindle/pull/48) [`8689316`](https://github.com/softzweig/spindle/commit/8689316df7c177d543da66880ddbcbed7b106a85) Thanks [@vinznt](https://github.com/vinznt)! - `PostgresRepository.search()` accepts `orderBy` to break ties between equally relevant matches. Relevance always ranks first: the requested `orderBy`, or the repository's default order when omitted, applies after the relevance score, and `id` stays the final tie-breaker, resolved the same way as `paginate`. The cursor carries the resolved order, so a token replayed with another `orderBy` throws `SpindlePaginationError`.
+
 ## 0.7.0
 
 ### Minor Changes
