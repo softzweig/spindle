@@ -1,9 +1,11 @@
 {
   "extends": "@softzweig/typescript-config/base.json",
-  "include": ["src", "test"],
+  "include": ["src", "test", "scripts"],
   "exclude": ["dist", "node_modules"],
   "compilerOptions": {
-    // The tests read from `node:crypto` and drive the dialect clients directly.
+    // The benchmark script imports the DDL helper as a `.ts` file so Node can run it directly.
+    "allowImportingTsExtensions": true,
+    // The tests and benchmark script read from `node:crypto` and drive the dialect clients directly.
     "types": ["node"]
   }
 }
